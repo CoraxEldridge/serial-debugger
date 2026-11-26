@@ -1,0 +1,7 @@
+# 统一换行符，避免 Windows 上的 CRLF 混进仓库
+* text=auto eol=lf
+
+# 二进制文件不要做换行转换
+*.png binary
+*.ico binary
+*.exe binary
