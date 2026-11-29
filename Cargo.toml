@@ -1,6 +1,6 @@
 [package]
 name = "serial-debugger"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "跨平台串口调试工具，图形界面，支持 HEX/文本收发、定时发送与日志导出"
 license = "MIT"
