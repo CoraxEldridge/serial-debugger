@@ -6,33 +6,47 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
-/// 收发方向。
+/// 监视区的一行。
+///
+/// 接收与发送共用同一条时间轴：同一毫秒内发生的两个方向会合并到同一行，
+/// 因此左右两列的表头时间戳天然一致，可以横向对上"发了什么 / 回了什么"。
+/// 单元格内容始终是单行（换行在入库时就已切开），这样界面才能按固定行高虚拟滚动。
+#[derive(Debug, Clone)]
+pub struct Row {
+    pub time: String,
+    pub rx: Option<Vec<u8>>,
+    pub tx: Option<Vec<u8>>,
+    /// 折行后这一行实际需要的高度（像素，取接收 / 发送两列的较大者）。
+    /// 由 [`Console::ensure_heights`] 用 egui 的真实排版结果填充并缓存；
+    /// `0.0` 表示还没量过。
+    pub height: f32,
+}
+
+impl Row {
+    fn new(time: &str) -> Self {
+        Self {
+            time: time.to_owned(),
+            rx: None,
+            tx: None,
+            height: 0.0,
+        }
+    }
+
+    /// 这一行占用的原始字节数（用于总量上限）。
+    fn bytes(&self) -> usize {
+        self.rx.as_ref().map_or(0, Vec::len) + self.tx.as_ref().map_or(0, Vec::len)
+    }
+}
+
+/// 单元格所处方向，界面层据此决定用哪种字体颜色去测量。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dir {
     Rx,
     Tx,
 }
 
-impl Dir {
-    pub fn label(self) -> &'static str {
-        match self {
-            Dir::Rx => "RX",
-            Dir::Tx => "TX",
-        }
-    }
-}
-
-/// 一条收发记录。始终只包含单行内容（换行在入库时就已切开），
-/// 这样界面才能按固定行高做虚拟滚动。
-#[derive(Debug, Clone)]
-pub struct Entry {
-    pub dir: Dir,
-    pub time: String,
-    pub bytes: Vec<u8>,
-}
-
 /// 发送时追加的换行符。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LineEnding {
     None,
     Cr,
@@ -70,10 +84,20 @@ impl LineEnding {
 /// 单行最多保留的原始字节数，防止设备不换行时缓冲区无限增长。
 const MAX_PARTIAL: usize = 8192;
 
+/// 默认保留的原始字节总量上限：行数上限之外的兜底，
+/// 避免"8192 字节的巨行 × 5000 行"吃掉几百 MB。
+pub const DEFAULT_MAX_BYTES: usize = 6 * 1024 * 1024;
+
 /// 控制台数据模型。
 pub struct Console {
-    pub entries: VecDeque<Entry>,
-    pub max_entries: usize,
+    /// 按时间升序排列的行，接收与发送分列在同一行上。
+    pub rows: VecDeque<Row>,
+    /// 最多保留多少行，超出丢最旧的。
+    pub max_rows: usize,
+    /// 最多保留多少原始字节，超出从最旧的行开始丢。
+    pub max_bytes: usize,
+    /// 当前保留的原始字节数（与 `rows` 同步维护）。
+    held_bytes: usize,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     /// 收到的数据不再进入显示区（仍计数、仍参与按行拆分）。
@@ -88,13 +112,17 @@ pub struct Console {
     pub auto_scroll: bool,
     /// 未成行的残余字节（按行模式使用）。
     partial: Vec<u8>,
+    /// 高度缓存对应的 (列宽位模式, 是否 HEX 显示)。
+    wrap_key: Option<(u32, bool)>,
 }
 
 impl Default for Console {
     fn default() -> Self {
         Self {
-            entries: VecDeque::new(),
-            max_entries: 5000,
+            rows: VecDeque::new(),
+            max_rows: 5000,
+            max_bytes: DEFAULT_MAX_BYTES,
+            held_bytes: 0,
             rx_bytes: 0,
             tx_bytes: 0,
             paused: false,
@@ -103,6 +131,7 @@ impl Default for Console {
             hex_view: false,
             auto_scroll: true,
             partial: Vec::new(),
+            wrap_key: None,
         }
     }
 }
@@ -119,8 +148,9 @@ impl Console {
     }
 
     pub fn clear(&mut self) {
-        self.entries.clear();
+        self.rows.clear();
         self.partial.clear();
+        self.held_bytes = 0;
     }
 
     /// 记录一段接收数据。
@@ -135,36 +165,33 @@ impl Console {
         }
         if !self.split_lines {
             if !data.is_empty() {
-                self.push_entry(Entry {
-                    dir: Dir::Rx,
-                    time: stamp.to_owned(),
-                    bytes: data.to_vec(),
-                });
+                self.add_rx(stamp, data.to_vec());
             }
             return;
         }
 
-        // 追加到未完成行，再按 '\n' 切分出完整行。
+        // 追加到未完成行，再按换行切分出完整行。
+        //
+        // 这里必须只扫一遍、只搬一次：设备一次回几百行时，如果每切一行都
+        // "从头 position 再 drain"，代价是 O(行数 × 字节数)，921600 波特下
+        // 光切行就能把 UI 线程占满。
         self.partial.extend_from_slice(data);
-        while let Some(pos) = self.partial.iter().position(|&b| b == b'\n') {
-            let mut line: Vec<u8> = self.partial.drain(..=pos).collect();
-            line.pop(); // 去掉 '\n'
+        let mut start = 0usize;
+        while let Some(rel) = self.partial[start..].iter().position(|&b| b == b'\n') {
+            let end = start + rel;
+            let mut line: Vec<u8> = self.partial[start..end].to_vec();
             if line.last() == Some(&b'\r') {
                 line.pop(); // 兼容 CRLF
             }
-            self.push_entry(Entry {
-                dir: Dir::Rx,
-                time: stamp.to_owned(),
-                bytes: line,
-            });
+            self.add_rx(stamp, line);
+            start = end + 1;
+        }
+        if start > 0 {
+            self.partial.drain(..start);
         }
         if self.partial.len() > MAX_PARTIAL {
-            let line: Vec<u8> = std::mem::take(&mut self.partial);
-            self.push_entry(Entry {
-                dir: Dir::Rx,
-                time: stamp.to_owned(),
-                bytes: line,
-            });
+            let line = std::mem::take(&mut self.partial);
+            self.add_rx(stamp, line);
         }
     }
 
@@ -178,51 +205,165 @@ impl Console {
         if self.paused || data.is_empty() {
             return;
         }
-        self.push_entry(Entry {
-            dir: Dir::Tx,
-            time: stamp.to_owned(),
-            bytes: data.to_vec(),
-        });
+        self.add_tx(stamp, data.to_vec());
     }
 
-    fn push_entry(&mut self, entry: Entry) {
-        self.entries.push_back(entry);
-        while self.entries.len() > self.max_entries {
-            self.entries.pop_front();
+    /// 写入接收列。
+    ///
+    /// 只有"同一时间戳 + 该方向还空着"才并到上一行；同方向再来一条
+    /// （比如一个数据块被切成多行）就另起一行，避免把多行糊成一格。
+    fn add_rx(&mut self, stamp: &str, bytes: Vec<u8>) {
+        if let Some(last) = self.rows.back_mut()
+            && last.time == stamp
+            && last.rx.is_none()
+        {
+            self.held_bytes += bytes.len();
+            last.rx = Some(bytes);
+            last.height = 0.0; // 内容变了，高度要重新量
+            return;
+        }
+        let mut row = Row::new(stamp);
+        row.rx = Some(bytes);
+        self.push_row(row);
+    }
+
+    /// 写入发送列，合并规则同 [`Self::add_rx`]。
+    fn add_tx(&mut self, stamp: &str, bytes: Vec<u8>) {
+        if let Some(last) = self.rows.back_mut()
+            && last.time == stamp
+            && last.tx.is_none()
+        {
+            self.held_bytes += bytes.len();
+            last.tx = Some(bytes);
+            last.height = 0.0;
+            return;
+        }
+        let mut row = Row::new(stamp);
+        row.tx = Some(bytes);
+        self.push_row(row);
+    }
+
+    fn push_row(&mut self, row: Row) {
+        // 高度交给 ensure_heights 用真实排版量，这里先标记为未测量
+        self.held_bytes += row.bytes();
+        self.rows.push_back(row);
+        // 行数与字节数双重上限：至少保留刚写进来的这一行
+        while self.rows.len() > 1
+            && (self.rows.len() > self.max_rows || self.held_bytes > self.max_bytes)
+        {
+            let Some(front) = self.rows.pop_front() else {
+                break;
+            };
+            self.held_bytes = self.held_bytes.saturating_sub(front.bytes());
         }
     }
 
-    /// 某条记录在当前显示模式下的主体文本。
-    pub fn render_body(&self, entry: &Entry) -> String {
-        if self.hex_view {
-            format_hex(&entry.bytes)
-        } else {
-            format_text(&entry.bytes)
+    /// 用真实排版结果刷新每行的高度缓存。
+    ///
+    /// `measure` 由界面层提供（拿 egui 的 galley 高度），必须用**绘制时的同一个颜色**，
+    /// 否则字体缓存里同一段文字会存两份 galley（内存翻倍且永远命中不了）。
+    ///
+    /// `budget` 限制单帧最多补测多少行：一次收到几百行、或拖动窗口改变列宽时，
+    /// 不会让整帧都被排版占满。补测顺序是**从新到旧**，所以自动滚动到底部时，
+    /// 用户正在看的那几行永远是最准的。
+    pub fn ensure_heights(
+        &mut self,
+        wrap_width: f32,
+        hex: bool,
+        budget: usize,
+        measure: impl Fn(&str, Dir) -> f32,
+    ) {
+        let key = (wrap_width.to_bits(), hex);
+        if self.wrap_key != Some(key) {
+            self.wrap_key = Some(key);
+            for row in &mut self.rows {
+                row.height = 0.0;
+            }
         }
+        if budget == 0 {
+            return;
+        }
+
+        // 先收集待测行号（新 -> 旧），再测量，最后写回：避免同时可变 / 不可变借用 self
+        let pending: Vec<usize> = self
+            .rows
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, row)| row.height <= 0.0)
+            .map(|(idx, _)| idx)
+            .take(budget)
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+
+        let measured: Vec<(usize, f32)> = pending
+            .into_iter()
+            .map(|idx| {
+                let row = &self.rows[idx];
+                let mut h = 0.0f32;
+                if let Some(bytes) = &row.rx {
+                    h = h.max(measure(&body_text(bytes, hex), Dir::Rx));
+                }
+                if let Some(bytes) = &row.tx {
+                    h = h.max(measure(&body_text(bytes, hex), Dir::Tx));
+                }
+                (idx, h.max(1.0))
+            })
+            .collect();
+        for (idx, h) in measured {
+            self.rows[idx].height = h;
+        }
+    }
+
+    /// 把一列字节转成当前显示模式下的文本。
+    pub fn render_body(&self, bytes: &[u8]) -> String {
+        body_text(bytes, self.hex_view)
     }
 
     /// 导出为日志文本（同时包含 HEX 与可读文本，便于事后排查）。
+    ///
+    /// 保持"一个方向一行"的扁平格式，方便 grep 与对 diff；双列只是界面呈现方式。
     pub fn export_log(&self) -> String {
-        let mut out = String::with_capacity(self.entries.len() * 64);
+        let mut out = String::with_capacity(self.rows.len() * 80);
         out.push_str("# 串口调试日志\n");
         out.push_str(&format!(
-            "# 导出时间: {}  记录数: {}  RX {} 字节  TX {} 字节\n",
+            "# 导出时间: {}  行数: {}  RX {} 字节  TX {} 字节\n",
             chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
-            self.entries.len(),
+            self.rows.len(),
             self.rx_bytes,
             self.tx_bytes
         ));
         out.push_str("# 格式: [时间] 方向 HEX |文本|\n");
-        for e in &self.entries {
-            out.push_str(&format!(
-                "[{}] {} {} |{}|\n",
-                e.time,
-                e.dir.label(),
-                format_hex(&e.bytes),
-                format_text(&e.bytes)
-            ));
+        for row in &self.rows {
+            if let Some(bytes) = &row.rx {
+                out.push_str(&format!(
+                    "[{}] RX {} |{}|\n",
+                    row.time,
+                    format_hex(bytes),
+                    format_text(bytes)
+                ));
+            }
+            if let Some(bytes) = &row.tx {
+                out.push_str(&format!(
+                    "[{}] TX {} |{}|\n",
+                    row.time,
+                    format_hex(bytes),
+                    format_text(bytes)
+                ));
+            }
         }
         out
+    }
+}
+
+/// 按当前显示模式把字节转成文本。
+fn body_text(bytes: &[u8], hex: bool) -> String {
+    if hex {
+        format_hex(bytes)
+    } else {
+        format_text(bytes)
     }
 }
 
@@ -378,48 +519,53 @@ mod tests {
     fn split_lines_keeps_partial() {
         let mut c = Console::default();
         c.push_rx_at(b"OK\r\nREADY\r\nhalf", "T");
-        let lines: Vec<String> = c.entries.iter().map(|e| format_text(&e.bytes)).collect();
+        let lines: Vec<String> = c
+            .rows
+            .iter()
+            .map(|r| format_text(r.rx.as_deref().unwrap()))
+            .collect();
         assert_eq!(lines, vec!["OK".to_string(), "READY".to_string()]);
         assert!(c.has_partial());
         c.push_rx_at(b"-line\n", "T");
-        assert_eq!(format_text(&c.entries.back().unwrap().bytes), "half-line");
+        let last = c.rows.back().unwrap();
+        assert_eq!(format_text(last.rx.as_deref().unwrap()), "half-line");
         assert!(!c.has_partial());
         assert_eq!(c.rx_bytes, 21);
     }
 
     #[test]
-    fn chunk_mode_keeps_one_entry_per_write() {
+    fn chunk_mode_keeps_one_row_per_write() {
         let mut c = Console {
             split_lines: false,
             ..Console::default()
         };
         c.push_rx_at(b"A\r\nB", "T");
-        assert_eq!(c.entries.len(), 1);
-        assert_eq!(format_text(&c.entries[0].bytes), "A··B");
+        assert_eq!(c.rows.len(), 1);
+        assert_eq!(format_text(c.rows[0].rx.as_deref().unwrap()), "A··B");
     }
 
     #[test]
-    fn paused_counts_bytes_but_hides_entries() {
+    fn paused_counts_bytes_but_hides_rows() {
         let mut c = Console {
             paused: true,
             ..Console::default()
         };
         c.push_rx_at(b"12345", "T");
-        assert!(c.entries.is_empty());
+        assert!(c.rows.is_empty());
         assert_eq!(c.rx_bytes, 5);
     }
 
     #[test]
-    fn entries_are_capped() {
+    fn rows_are_capped() {
         let mut c = Console {
-            max_entries: 3,
+            max_rows: 3,
             ..Console::default()
         };
         for i in 0..10u8 {
             c.push_tx_at(&[i], "T");
         }
-        assert_eq!(c.entries.len(), 3);
-        assert_eq!(c.entries.front().unwrap().bytes, vec![7]);
+        assert_eq!(c.rows.len(), 3);
+        assert_eq!(c.rows.front().unwrap().tx.as_deref(), Some(&[7u8][..]));
         assert_eq!(c.tx_bytes, 10);
     }
 
@@ -427,8 +573,185 @@ mod tests {
     fn long_line_is_flushed() {
         let mut c = Console::default();
         c.push_rx_at(&vec![b'a'; MAX_PARTIAL + 10], "T");
-        assert_eq!(c.entries.len(), 1);
+        assert_eq!(c.rows.len(), 1);
         assert!(!c.has_partial());
+    }
+
+    /// 同一毫秒的收发要落在同一行上，这样左右两列的时间戳天然一致。
+    #[test]
+    fn same_timestamp_merges_into_one_row() {
+        let mut c = Console::default();
+        c.push_tx_at(b"AT", "12:00:00.100");
+        c.push_rx_at(b"OK\n", "12:00:00.100");
+        assert_eq!(c.rows.len(), 1);
+        let row = &c.rows[0];
+        assert_eq!(row.time, "12:00:00.100");
+        assert_eq!(row.tx.as_deref(), Some(&b"AT"[..]));
+        assert_eq!(row.rx.as_deref(), Some(&b"OK"[..]));
+    }
+
+    /// 不同时刻的收发各占一行，时间列严格递增，便于按时间轴对读。
+    #[test]
+    fn different_timestamps_create_separate_rows() {
+        let mut c = Console::default();
+        c.push_tx_at(b"AT", "12:00:00.100");
+        c.push_rx_at(b"OK\n", "12:00:00.140");
+        c.push_tx_at(b"AT+CSQ", "12:00:00.200");
+        assert_eq!(c.rows.len(), 3);
+        assert!(c.rows[0].rx.is_none());
+        assert!(c.rows[1].tx.is_none());
+        assert_eq!(c.rows[2].time, "12:00:00.200");
+    }
+
+    /// 同方向同一时间戳的多行（一个数据块被切开）不能被糊成一行。
+    #[test]
+    fn same_direction_never_merges() {
+        let mut c = Console::default();
+        c.push_rx_at(b"line1\nline2\n", "12:00:00.100");
+        assert_eq!(c.rows.len(), 2);
+        assert!(c.rows.iter().all(|r| r.rx.is_some() && r.tx.is_none()));
+    }
+
+    /// 接收方同一毫秒内先到两条行数据，随后的发送接在最后一行而不是第一行。
+    #[test]
+    fn tx_merges_into_latest_row_only() {
+        let mut c = Console::default();
+        c.push_rx_at(b"a\nb\n", "12:00:00.100");
+        c.push_tx_at(b"X", "12:00:00.100");
+        assert_eq!(c.rows.len(), 2);
+        assert!(c.rows[0].tx.is_none());
+        assert_eq!(c.rows[1].tx.as_deref(), Some(&b"X"[..]));
+    }
+
+    #[test]
+    fn heights_are_cached_and_invalidated() {
+        let mut c = Console::default();
+        c.push_rx_at(b"first\n", "T1");
+        c.push_tx_at(b"second", "T2");
+
+        // 假测量：每个字符 10px 高，便于验证取两列的较大者
+        let measure = |text: &str, _dir: Dir| text.chars().count() as f32 * 10.0;
+        c.ensure_heights(100.0, false, 64, measure);
+        assert!(c.rows[0].height >= 50.0, "first 高度 {}", c.rows[0].height);
+        assert!(c.rows[1].height >= 60.0, "second 高度 {}", c.rows[1].height);
+
+        // 同宽同模式再调用不会重算（高度保持不变）
+        let before = c.rows[0].height;
+        c.ensure_heights(100.0, false, 64, |_, _| 999.0);
+        assert_eq!(c.rows[0].height, before);
+
+        // 列宽变化后失效并重算
+        c.ensure_heights(50.0, false, 64, |_, _| 123.0);
+        assert_eq!(c.rows[0].height, 123.0);
+
+        // 同一毫秒合并进来新内容时，该行高度要重新测量
+        c.push_tx_at(b"x", "T1");
+        c.ensure_heights(50.0, false, 64, |_, _| 7.0);
+        assert_eq!(c.rows.back().unwrap().height, 7.0);
+    }
+
+    /// 测量预算要生效，而且优先补给最新的行（自动滚动时用户看的就是底部）。
+    #[test]
+    fn measure_budget_prefers_newest_rows() {
+        let mut c = Console::default();
+        // 用发送列构造多行：接收列默认按换行符切行，单字节进去还留在 partial 里
+        for i in 0..10u8 {
+            c.push_tx_at(&[b'a' + i], "T");
+        }
+        c.ensure_heights(100.0, false, 3, |_, _| 10.0);
+        let measured: Vec<usize> = c
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.height > 0.0)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(measured, vec![7, 8, 9], "应当只测最新的三行");
+
+        // 下一帧继续从剩下的最新行开始补
+        c.ensure_heights(100.0, false, 3, |_, _| 10.0);
+        let measured: Vec<usize> = c
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.height > 0.0)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(measured, vec![4, 5, 6, 7, 8, 9]);
+    }
+
+    /// 换列宽时全部失效，但每帧只补一部分，不会一帧量五千行。
+    #[test]
+    fn resize_invalidates_but_measuring_is_budgeted() {
+        let mut c = Console {
+            max_rows: 100,
+            ..Console::default()
+        };
+        for i in 0..100u8 {
+            c.push_tx_at(&[b'a' + (i % 26)], "T");
+        }
+        c.ensure_heights(100.0, false, 1000, |_, _| 5.0);
+        assert!(c.rows.iter().all(|r| r.height > 0.0));
+
+        c.ensure_heights(80.0, false, 8, |_, _| 6.0);
+        let done = c.rows.iter().filter(|r| r.height > 0.0).count();
+        assert_eq!(done, 8, "换宽后这一帧只该量 8 行，实际 {done}");
+    }
+
+    /// 切行必须是线性的：一次回很多行时不能有 O(行数 × 字节数) 的退化。
+    #[test]
+    fn many_lines_in_one_chunk() {
+        let mut c = Console::default();
+        let chunk: Vec<u8> = (0..500).flat_map(|_| b"OK\r\n".to_vec()).collect();
+        c.push_rx_at(&chunk, "T");
+        assert_eq!(c.rows.len(), 500);
+        assert!(!c.has_partial());
+        assert!(c.rows.iter().all(|r| r.rx.as_deref() == Some(&b"OK"[..])));
+        assert_eq!(c.rx_bytes, chunk.len() as u64);
+    }
+
+    /// 一行的两半分两次到（CRLF 被切开）时也要拼对。
+    #[test]
+    fn crlf_split_across_chunks() {
+        let mut c = Console::default();
+        c.push_rx_at(b"AB\r", "T");
+        assert_eq!(c.rows.len(), 0, "只有 \\r 还不该成行");
+        c.push_rx_at(b"\nCD", "T");
+        assert_eq!(c.rows.len(), 1);
+        assert_eq!(c.rows[0].rx.as_deref(), Some(&b"AB"[..]));
+        assert!(c.has_partial());
+        c.push_rx_at(b"\r\n", "T");
+        assert_eq!(c.rows.len(), 2);
+        assert_eq!(c.rows[1].rx.as_deref(), Some(&b"CD"[..]));
+        assert!(!c.has_partial());
+    }
+
+    /// 字节总量上限：总量超了从最旧的行开始丢，行数上限仍独立生效。
+    #[test]
+    fn byte_budget_evicts_oldest_rows() {
+        let mut c = Console {
+            max_rows: 1000,
+            max_bytes: 250,
+            ..Console::default()
+        };
+        for _ in 0..10 {
+            c.push_tx_at(&[b'x'; 100], "T");
+        }
+        assert!(c.rows.len() <= 3, "只该留 3 行，实际 {}", c.rows.len());
+        assert!(c.rows.len() >= 2, "至少留两行，不能把刚写的一行也丢掉");
+        // 计数不受丢行影响
+        assert_eq!(c.tx_bytes, 1000);
+    }
+
+    #[test]
+    fn export_log_covers_both_directions() {
+        let mut c = Console::default();
+        c.push_tx_at(b"AT", "12:00:00.100");
+        c.push_rx_at(b"OK\n", "12:00:00.150");
+        let log = c.export_log();
+        assert!(log.contains("[12:00:00.100] TX 41 54 |AT|"), "{log}");
+        assert!(log.contains("[12:00:00.150] RX 4F 4B |OK|"), "{log}");
+        assert!(log.contains("行数: 2"), "{log}");
     }
 
     #[test]

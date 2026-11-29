@@ -4,13 +4,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, Pos2, Response, RichText, Sense, Shape, Stroke,
+    self, Align2, Color32, CornerRadius, FontId, Pos2, Response, RichText, Sense, Shape, Stroke,
     StrokeKind, TextStyle, Ui,
 };
 
-use crate::console::{self, Console, Dir, Entry, LineEnding};
-use crate::serial::{self, FlowKind, ParityKind, PortConfig, PortDesc, RxEvent, SerialLink, Waker};
-use crate::settings::{Settings, ThemeChoice};
+use crate::console::{self, Console, Dir, LineEnding, Row};
+use crate::serial::{
+    self, FlowKind, LinkEvent, ParityKind, PortConfig, PortDesc, PortScanner, SerialLink, Waker,
+};
+use crate::settings::{SendKey, Settings, SettingsSaver, ThemeChoice};
 
 /// 端口列表自动刷新周期。
 const PORTS_REFRESH: Duration = Duration::from_secs(2);
@@ -20,6 +22,8 @@ const SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
 const STATUS_TTL: Duration = Duration::from_secs(8);
 /// 调制解调器信号采样周期。
 const MODEM_REFRESH: Duration = Duration::from_millis(300);
+/// 每帧最多补测多少行高度：接收洪水或拖动窗口时，别让排版占满整帧。
+const MEASURE_BUDGET: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -110,10 +114,43 @@ pub struct SerialApp {
     modem_at: Instant,
     theme: ThemeChoice,
     theme_applied: Option<ThemeChoice>,
+    /// 发送框的回车行为。
+    send_key: SendKey,
+    /// 设置窗口是否展开。
+    show_settings: bool,
     last_log_path: String,
     /// 最近一次成功保存到磁盘的配置。
     saved: Settings,
     dirty_at: Option<Instant>,
+    /// 上次提交写盘的配置指纹（替代"每帧克隆整份配置再深比较"）。
+    saved_key: Option<u64>,
+    /// 发送历史的修改次数：历史只在 `push_history` 里变，用计数判脏最省。
+    history_rev: u64,
+    /// 后台端口枚举器：SetupAPI/注册表枚举不能占 UI 线程。
+    scanner: PortScanner,
+    /// 后台写盘器：`fs::write` 遇到杀软扫描能到上百毫秒。
+    saver: SettingsSaver,
+    /// 复用的行高 / 前缀和缓冲，避免每帧重新分配 40 KB。
+    heights_buf: Vec<f32>,
+    prefix_buf: Vec<f32>,
+    /// "待发 N 字节"的缓存，避免每帧重新解析 HEX 输入。
+    payload_cache: Option<PayloadCache>,
+}
+
+/// 待发字节数的缓存条目。
+struct PayloadCache {
+    key: u64,
+    result: Result<usize, String>,
+}
+
+/// 输入文本 + 发送模式的指纹，用来判断"待发字节数要不要重算"。
+fn payload_key(text: &str, hex: bool, ending: LineEnding) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    hex.hash(&mut h);
+    ending.hash(&mut h);
+    h.finish()
 }
 
 impl SerialApp {
@@ -144,16 +181,20 @@ impl SerialApp {
             modem_at: Instant::now(),
             theme: settings.theme,
             theme_applied: None,
+            send_key: settings.send_key,
+            show_settings: false,
             last_log_path: String::new(),
             saved: settings,
             dirty_at: None,
+            saved_key: None,
+            history_rev: 0,
+            scanner: PortScanner::new(),
+            saver: SettingsSaver::new(),
+            heights_buf: Vec::new(),
+            prefix_buf: Vec::new(),
+            payload_cache: None,
         };
-        app.refresh_ports();
-        if app.cfg.path.is_empty()
-            && let Some(first) = app.ports.first()
-        {
-            app.cfg.path = first.name.clone();
-        }
+        app.request_ports();
         app.apply_theme(&cc.egui_ctx);
         app
     }
@@ -176,18 +217,36 @@ impl SerialApp {
         self.theme_applied = Some(self.theme);
     }
 
-    fn refresh_ports(&mut self) {
-        match serial::list_ports() {
-            Ok(list) => {
-                self.ports = list;
-                self.port_err = None;
-            }
-            Err(e) => self.port_err = Some(e),
+    /// 请求一次后台枚举，立即返回。
+    fn request_ports(&mut self) {
+        if self.scanner.request() {
+            self.ports_at = Instant::now();
         }
-        self.ports_at = Instant::now();
     }
 
-    /// 把读线程的数据搬进显示区。
+    /// 收取后台枚举结果；到期再发起下一次。
+    fn poll_ports(&mut self) {
+        while let Some(result) = self.scanner.try_result() {
+            match result {
+                Ok(list) => {
+                    self.ports = list;
+                    self.port_err = None;
+                    // 首次拿到列表时补一个默认端口，输入框不会一直空着
+                    if self.cfg.path.is_empty()
+                        && let Some(first) = self.ports.first()
+                    {
+                        self.cfg.path = first.name.clone();
+                    }
+                }
+                Err(e) => self.port_err = Some(e),
+            }
+        }
+        if self.ports_at.elapsed() >= PORTS_REFRESH {
+            self.request_ports();
+        }
+    }
+
+    /// 把读/写线程的事件搬进界面。
     fn drain_serial(&mut self) {
         let events = self.link.poll(1024);
         if events.is_empty() {
@@ -195,14 +254,17 @@ impl SerialApp {
         }
         for ev in events {
             match ev {
-                RxEvent::Data(bytes) => self.console.push_rx(&bytes),
-                RxEvent::Error(e) => {
+                LinkEvent::Data(bytes) => self.console.push_rx(&bytes),
+                LinkEvent::ReadError(e) => {
                     self.set_status(Kind::Error, format!("串口读取中断：{e}（已关闭）"));
                     self.link.close();
                     self.rate
                         .reset(self.console.rx_bytes, self.console.tx_bytes);
                     self.modem = None;
                 }
+                // 那行 TX 在入队时就显示了，成功不必再打扰用户
+                LinkEvent::Sent { .. } => {}
+                LinkEvent::SendFailed(e) => self.set_status(Kind::Error, e),
             }
         }
     }
@@ -262,6 +324,25 @@ impl SerialApp {
         Ok(bytes)
     }
 
+    /// 待发字节数（带缓存）：输入没变就不重新解析。
+    ///
+    /// 之前这里每帧调一次 `build_payload`，HEX 模式下等于每帧把整段输入
+    /// parse 一遍，粘贴大段 HEX 时输入框会明显发涩。
+    fn pending_len(&mut self) -> Result<usize, String> {
+        let key = payload_key(&self.send_text, self.send_hex, self.line_ending);
+        if let Some(cache) = &self.payload_cache
+            && cache.key == key
+        {
+            return cache.result.clone();
+        }
+        let result = self.build_payload().map(|b| b.len());
+        self.payload_cache = Some(PayloadCache {
+            key,
+            result: result.clone(),
+        });
+        result
+    }
+
     fn do_send(&mut self) {
         if !self.link.is_open() {
             self.set_status(Kind::Warn, "串口未打开，无法发送");
@@ -278,11 +359,14 @@ impl SerialApp {
             self.set_status(Kind::Warn, "发送内容为空");
             return;
         }
-        match self.link.write(&bytes) {
+        // 只入队，真正的 write_all 在写线程里跑：界面不会被发送阻塞。
+        // 4 KB 经 USB CDC 要 40 ms，9600 波特发 100 字节要 103 ms，
+        // 放在渲染线程上就是肉眼可见的卡顿。
+        match self.link.send(&bytes) {
             Ok(()) => {
                 self.console.push_tx(&bytes);
-                let text = self.send_text.clone();
-                self.saved.push_history(&text);
+                self.saved.push_history(&self.send_text);
+                self.history_rev += 1;
             }
             Err(e) => self.set_status(Kind::Error, e),
         }
@@ -295,15 +379,18 @@ impl SerialApp {
 
     fn console_text(&self) -> String {
         let mut out = String::new();
-        for e in &self.console.entries {
-            if self.console.show_time {
-                out.push_str(&e.time);
+        for row in &self.console.rows {
+            for (label, bytes) in [("RX", row.rx.as_deref()), ("TX", row.tx.as_deref())] {
+                let Some(bytes) = bytes else { continue };
+                if self.console.show_time {
+                    out.push_str(&row.time);
+                    out.push(' ');
+                }
+                out.push_str(label);
                 out.push(' ');
+                out.push_str(&self.console.render_body(bytes));
+                out.push('\n');
             }
-            out.push_str(e.dir.label());
-            out.push(' ');
-            out.push_str(&self.console.render_body(e));
-            out.push('\n');
         }
         out
     }
@@ -402,7 +489,7 @@ impl SerialApp {
             .on_hover_text("重新枚举串口（每 2 秒自动刷新）")
             .clicked()
         {
-            self.refresh_ports();
+            self.request_ports();
         }
         if let Some(err) = &self.port_err {
             // 直接用文字提示，不画警告符号字形
@@ -568,10 +655,11 @@ impl SerialApp {
                 ui.add_space(4.0);
                 ui.add(
                     egui::TextEdit::multiline(&mut self.send_text)
+                        .id(send_box_id())
                         .desired_rows(2)
                         .desired_width(f32::INFINITY)
                         .font(TextStyle::Monospace)
-                        .hint_text("输入要发送的内容…（Ctrl+Enter 发送）"),
+                        .hint_text(format!("输入要发送的内容…（{}）", self.send_key.hint())),
                 );
 
                 ui.horizontal_wrapped(|ui| {
@@ -604,31 +692,39 @@ impl SerialApp {
                     .on_hover_text("按固定间隔重复发送上面的内容");
 
                     ui.separator();
-                    let history = self.saved.history.clone();
+                    // 直接借用历史列表，不再每帧克隆一整份 Vec<String>
                     egui::ComboBox::from_id_salt("history")
                         .width(150.0)
-                        .selected_text(if history.is_empty() {
+                        .selected_text(if self.saved.history.is_empty() {
                             "历史（空）"
                         } else {
                             "历史记录"
                         })
                         .show_ui(ui, |ui| {
-                            for item in &history {
+                            for item in &self.saved.history {
                                 if ui.selectable_label(false, item).clicked() {
-                                    self.send_text = item.clone();
+                                    let picked = item.clone();
+                                    self.send_text = picked;
                                 }
                             }
                         });
                     if ui.button("清空输入").clicked() {
                         self.send_text.clear();
                     }
-                    ui.label(
-                        RichText::new(format!(
-                            "待发 {} 字节",
-                            self.build_payload().map(|b| b.len()).unwrap_or(0)
-                        ))
-                        .weak(),
-                    );
+                    match self.pending_len() {
+                        Ok(n) => {
+                            ui.label(RichText::new(format!("待发 {n} 字节")).weak());
+                        }
+                        // 以前这里用 unwrap_or(0) 把 HEX 解析错误吞掉了
+                        Err(e) => {
+                            ui.label(
+                                RichText::new("待发 —（HEX 有误）")
+                                    .color(Kind::Warn.color())
+                                    .weak(),
+                            )
+                            .on_hover_text(e);
+                        }
+                    }
                 });
                 ui.add_space(2.0);
             });
@@ -666,19 +762,18 @@ impl SerialApp {
                     self.save_log();
                 }
                 ui.separator();
-                ui.label(RichText::new(format!("{} 行", self.console.entries.len())).weak());
+                ui.label(RichText::new(format!("{} 行", self.console.rows.len())).weak());
                 if self.console.has_partial() {
                     ui.label(RichText::new("（有未成行数据）").weak());
                 }
                 ui.separator();
-                egui::ComboBox::from_id_salt("theme")
-                    .width(84.0)
-                    .selected_text(self.theme.label())
-                    .show_ui(ui, |ui| {
-                        for t in ThemeChoice::ALL {
-                            ui.selectable_value(&mut self.theme, t, t.label());
-                        }
-                    });
+                if ui
+                    .button("设置")
+                    .on_hover_text("主题、发送按键等偏好")
+                    .clicked()
+                {
+                    self.show_settings = true;
+                }
             });
             ui.separator();
             self.console_list(ui);
@@ -686,7 +781,36 @@ impl SerialApp {
     }
 
     fn console_list(&mut self, ui: &mut Ui) {
-        if self.console.entries.is_empty() {
+        // 表头与数据行用同一套列宽计算，左右两列才能严格对齐。
+        let layout = ConsoleLayout::new(ui, self.console.show_time);
+
+        // 折行交给 egui，行高用它的真实排版结果量出来：
+        // "算出来的高度"就是"画出来的高度"，变高虚拟滚动不会行压行。
+        {
+            let hex = self.console.hex_view;
+            let painter = ui.painter().clone();
+            let wrap_w = layout.cell_w;
+            let font = layout.font.clone();
+            let (rx_color, tx_color) = column_colors(ui.visuals());
+            // 测量必须用"绘制时的同一个颜色和同一套排版参数"，否则字体缓存里
+            // 同一段文字会存两份 galley（内存翻倍、且每次都要重新排版）。
+            self.console
+                .ensure_heights(wrap_w, hex, MEASURE_BUDGET, |text, dir| {
+                    let color = match dir {
+                        Dir::Rx => rx_color,
+                        Dir::Tx => tx_color,
+                    };
+                    painter
+                        .layout(text.to_owned(), font.clone(), color, wrap_w)
+                        .size()
+                        .y
+                });
+        }
+
+        self.console_header(ui, &layout);
+        ui.separator();
+
+        if self.console.rows.is_empty() {
             ui.centered_and_justified(|ui| {
                 ui.label(
                     RichText::new(if self.link.is_open() {
@@ -700,31 +824,119 @@ impl SerialApp {
             return;
         }
 
-        let row_h = ui.text_style_height(&TextStyle::Monospace) + 2.0;
-        let total = self.console.entries.len();
-        let stick = self.console.auto_scroll;
         let console = &self.console;
+        let n = console.rows.len();
 
-        egui::ScrollArea::both()
+        // 每行高度不同，先算前缀和，滚动时用它定位可见区间。
+        // 缓冲复用，避免每帧重新分配（5000 行时是 40 KB/帧）。
+        let mut heights = std::mem::take(&mut self.heights_buf);
+        let mut prefix = std::mem::take(&mut self.prefix_buf);
+        heights.clear();
+        prefix.clear();
+        prefix.push(0.0f32);
+        for row in &console.rows {
+            let h = layout.row_height(row.height);
+            heights.push(h);
+            let last = *prefix.last().unwrap();
+            prefix.push(last + h);
+        }
+        let total_h = *prefix.last().unwrap();
+
+        let stick = console.auto_scroll;
+        egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .stick_to_bottom(stick)
-            .show_rows(ui, row_h, total, |ui, range| {
-                for idx in range {
-                    if let Some(entry) = console.entries.get(idx) {
-                        console_row(ui, console, entry);
+            .show_viewport(ui, |ui, viewport| {
+                ui.set_height(total_h);
+                let content = ui.max_rect();
+                let top = content.top();
+
+                // 二分找到第一个可见行；多画一行避免半行滚动时上方露白
+                let first = prefix
+                    .partition_point(|&y| y < viewport.min.y)
+                    .saturating_sub(1)
+                    .min(n - 1);
+
+                // 每行都用绝对矩形定位，不依赖父级光标的推进量，
+                // 避免累计误差把下面几行叠在一起。
+                for idx in first..n {
+                    if prefix[idx] >= viewport.max.y + layout.line_h {
+                        break;
                     }
+                    let row_rect = egui::Rect::from_min_size(
+                        Pos2::new(content.left(), top + prefix[idx]),
+                        egui::vec2(content.width(), heights[idx]),
+                    );
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(row_rect)
+                            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                        |ui| {
+                            console_row(ui, console, &console.rows[idx], &layout, heights[idx]);
+                        },
+                    );
                 }
             });
+
+        // 缓冲还回去，下一帧继续复用
+        self.heights_buf = heights;
+        self.prefix_buf = prefix;
+    }
+
+    /// 双列表头：时间 | 接收 | 发送。
+    fn console_header(&self, ui: &mut Ui, layout: &ConsoleLayout) {
+        let (rx_color, tx_color) = column_colors(ui.visuals());
+        // 表头字号与正文一致，只靠颜色和粗细区分
+        let header_h = ui.text_style_height(&TextStyle::Body) + 4.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = layout.gap;
+            if self.console.show_time {
+                header_cell(ui, layout.time_w, header_h, RichText::new("时间").weak());
+            }
+            header_cell(
+                ui,
+                layout.cell_w,
+                header_h,
+                RichText::new("接收 RX").strong().color(rx_color),
+            );
+            header_cell(
+                ui,
+                layout.cell_w,
+                header_h,
+                RichText::new("发送 TX").strong().color(tx_color),
+            );
+        });
     }
 
     fn handle_shortcuts(&mut self, ui: &mut Ui) {
-        let send = ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter));
+        let ctx = ui.ctx().clone();
+        let box_id = send_box_id();
+
+        // 回车相关：先把按键事件吃掉，TextEdit 就看不到它，
+        // 这样"发送"不会顺带插入换行，"换行"也不用事后撤销。
+        let (send_by_enter, newline_by_enter) = match self.send_key {
+            SendKey::Enter => (
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)),
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter)),
+            ),
+            SendKey::CtrlEnter => (
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter)),
+                false,
+            ),
+        };
+
+        if newline_by_enter {
+            insert_at_cursor(&ctx, box_id, &mut self.send_text, '\n');
+        }
+
         let clear = ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::L));
         let open = ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::O));
         let pause = ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::P));
 
+        if send_by_enter {
+            self.do_send();
+        }
         if open {
-            let ctx = ui.ctx().clone();
             self.toggle_open(&ctx);
         }
         if clear {
@@ -733,12 +945,97 @@ impl SerialApp {
         if pause {
             self.console.paused = !self.console.paused;
         }
-        if send {
-            self.do_send();
+    }
+
+    /// 设置窗口：主题、发送按键等偏好都放这里，工具栏只留一个入口。
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        if !self.show_settings {
+            return;
         }
+        let mut open = self.show_settings;
+        egui::Window::new("设置")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(360.0);
+
+                ui.label(RichText::new("主题").strong());
+                for choice in ThemeChoice::ALL {
+                    ui.radio_value(&mut self.theme, choice, choice.label());
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                ui.label(RichText::new("发送框回车行为").strong());
+                for mode in SendKey::ALL {
+                    ui.radio_value(&mut self.send_key, mode, mode.label());
+                }
+                ui.label(
+                    RichText::new("单行指令用 Enter 发送更顺手；要写多行文本就选另一项。")
+                        .small()
+                        .weak(),
+                );
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.label(RichText::new("其它快捷键").strong());
+                ui.label(RichText::new("Ctrl+O 打开 / 关闭串口").small().weak());
+                ui.label(RichText::new("Ctrl+L 清空监视区").small().weak());
+                ui.label(RichText::new("Ctrl+P 暂停 / 继续显示").small().weak());
+            });
+        self.show_settings = open;
+    }
+
+    /// 当前配置的指纹，用来判断"是否真的变了"。
+    ///
+    /// 以前这里每帧克隆整份配置（含 30 条历史字符串）再深比较，
+    /// 只为得到一个 bool；现在只算一个 u64。
+    fn persist_key(&self, ctx: &egui::Context) -> u64 {
+        use std::hash::{Hash, Hasher};
+
+        let size = ctx.content_rect().size();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.cfg.hash(&mut h);
+        self.send_hex.hash(&mut h);
+        self.line_ending.hash(&mut h);
+        self.auto_send_ms.hash(&mut h);
+        self.console.show_time.hash(&mut h);
+        self.console.hex_view.hash(&mut h);
+        self.console.split_lines.hash(&mut h);
+        self.console.auto_scroll.hash(&mut h);
+        self.theme.hash(&mut h);
+        self.send_key.hash(&mut h);
+        self.history_rev.hash(&mut h);
+        size.x.to_bits().hash(&mut h);
+        size.y.to_bits().hash(&mut h);
+        h.finish()
     }
 
     fn persist(&mut self, ctx: &egui::Context) {
+        // 写盘结果回收：失败要重试，否则用户的设置会静默丢掉
+        while let Some(result) = self.saver.try_result() {
+            if let Err(e) = result {
+                self.set_status(Kind::Error, format!("保存配置失败：{e}"));
+                self.saved_key = None;
+                self.dirty_at = Some(Instant::now());
+            }
+        }
+
+        let key = self.persist_key(ctx);
+        if self.saved_key == Some(key) {
+            self.dirty_at = None;
+            return;
+        }
+        let since = *self.dirty_at.get_or_insert_with(Instant::now);
+        if since.elapsed() < SAVE_DEBOUNCE {
+            return;
+        }
+
         let size = ctx.content_rect().size();
         let snap = Settings {
             cfg: self.cfg.clone(),
@@ -750,38 +1047,25 @@ impl SerialApp {
             split_lines: self.console.split_lines,
             auto_scroll: self.console.auto_scroll,
             theme: self.theme,
+            send_key: self.send_key,
             history: self.saved.history.clone(),
             window_size: Some([size.x, size.y]),
         };
-
-        if snap == self.saved {
-            self.dirty_at = None;
-            return;
-        }
-        let since = *self.dirty_at.get_or_insert_with(Instant::now);
-        if since.elapsed() < SAVE_DEBOUNCE {
-            return;
-        }
-        match snap.save() {
-            Ok(()) => {
-                self.saved = snap;
-                self.dirty_at = None;
-            }
-            Err(e) => {
-                self.set_status(Kind::Error, e);
-                self.dirty_at = Some(Instant::now());
-            }
-        }
+        // 交给后台线程写，UI 立刻继续
+        self.saver.request(snap);
+        self.saved_key = Some(key);
+        self.dirty_at = None;
     }
 }
 
 impl eframe::App for SerialApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        // 界面已经真的跑起来了：之后再 panic 才值得弹窗
+        crate::mark_ui_alive();
+
         let ctx = ui.ctx().clone();
 
-        if self.ports_at.elapsed() >= PORTS_REFRESH {
-            self.refresh_ports();
-        }
+        self.poll_ports();
         self.drain_serial();
         self.rate
             .update(self.console.rx_bytes, self.console.tx_bytes);
@@ -793,10 +1077,17 @@ impl eframe::App for SerialApp {
         self.top_bar(ui);
         self.send_area(ui);
         self.console_area(ui);
+        self.settings_window(&ctx);
 
         self.persist(&ctx);
         // 保证计时类界面（时长、速率、定时发送）持续推进。
-        ctx.request_repaint_after(Duration::from_millis(100));
+        // 空闲时降到 2 Hz：串口没开、也没有正在淡出的提示，没必要每秒画 10 次。
+        let idle = !self.link.is_open() && self.status.is_none();
+        ctx.request_repaint_after(if idle {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_millis(100)
+        });
     }
 }
 
@@ -900,67 +1191,224 @@ fn power_button(ui: &mut Ui, running: bool) -> Response {
         .on_hover_text(hint)
 }
 
-/// 单行 console 渲染：时间 | 方向 | 内容，固定行高，超宽时横向滚动。
-fn console_row(ui: &mut Ui, console: &Console, entry: &Entry) {
-    let font = TextStyle::Monospace.resolve(ui.style());
-    let dark = ui.visuals().dark_mode;
+/// 发送框的固定 id，快捷键与光标操作都要用到它。
+fn send_box_id() -> egui::Id {
+    // Id::new 已在 0.37 标记弃用，这里要的是一个全局唯一的固定 id
+    egui::Id::unique("send_text_box")
+}
 
-    let (dir_color, body_color) = match entry.dir {
-        Dir::Rx => (
-            if dark {
-                Color32::from_rgb(150, 210, 255)
-            } else {
-                Color32::from_rgb(0, 100, 170)
-            },
-            ui.visuals().text_color(),
-        ),
-        Dir::Tx => (
-            if dark {
-                Color32::from_rgb(140, 230, 160)
-            } else {
-                Color32::from_rgb(0, 130, 60)
-            },
-            if dark {
-                Color32::from_rgb(215, 255, 225)
-            } else {
-                Color32::from_rgb(0, 80, 40)
-            },
-        ),
-    };
+/// 在发送框的光标处插入一个字符，并把光标后移一位。
+///
+/// 没有焦点 / 没有光标信息时退化为追加到末尾，保证按键总是有效果。
+fn insert_at_cursor(ctx: &egui::Context, id: egui::Id, text: &mut String, ch: char) {
+    let state = egui::text_edit::TextEditState::load(ctx, id);
+    let char_count = text.chars().count();
+    let at = state
+        .as_ref()
+        .and_then(|s| s.cursor.char_range())
+        .map(|range| range.primary.index.0.min(char_count))
+        .unwrap_or(char_count);
 
-    let mut job = egui::text::LayoutJob::default();
+    let byte = text
+        .char_indices()
+        .nth(at)
+        .map(|(b, _)| b)
+        .unwrap_or(text.len());
+    text.insert(byte, ch);
+
+    if let Some(mut state) = state {
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(
+                egui::text::CCursor::new(at + 1),
+            )));
+        state.store(ctx, id);
+    }
+}
+
+/// 监视区列间距。
+const CELL_GAP: f32 = 10.0;
+/// 给浮动滚动条和亚像素误差留的余量，避免列宽溢出触发横向滚动。
+const WIDTH_MARGIN: f32 = 6.0;
+/// 单元格上下留白。
+const ROW_PAD: f32 = 2.0;
+/// 列宽量化步长：拖动窗口时不会每移动一个像素就把全部行高作废重排。
+const COLUMN_STEP: f32 = 4.0;
+
+/// 双列监视区的列宽与基准行高。
+///
+/// 表头和数据行都从同一个实例取值，保证上下严格对齐；两列等宽，
+/// 时间列独立在最左边，成为接收与发送共享的那条时间轴。
+struct ConsoleLayout {
+    time_w: f32,
+    cell_w: f32,
+    /// 单行文字高度，用于估算可见行范围
+    line_h: f32,
+    gap: f32,
+    /// 正文（等宽）字体，测量与绘制共用，保证两边排版完全一致
+    font: FontId,
+}
+
+impl ConsoleLayout {
+    fn new(ui: &Ui, show_time: bool) -> Self {
+        let gap = CELL_GAP;
+        let mono = TextStyle::Monospace.resolve(ui.style());
+
+        // 单行高度直接用样式给的值，和 egui 排版用的一致
+        let line_h = ui.text_style_height(&TextStyle::Monospace);
+
+        let avail = ui.available_width() - WIDTH_MARGIN;
+        // 时间列宽度按实际字宽量出来，换字体 / 改 DPI / 改字号都不会截断
+        let time_w = if show_time {
+            let sample = ui
+                .painter()
+                .layout_no_wrap("00:00:00.000".to_owned(), mono.clone(), Color32::WHITE)
+                .size()
+                .x;
+            sample + 12.0
+        } else {
+            0.0
+        };
+
+        // 两列等分剩余宽度；窗口太窄时给个下限，宁可挤一点也别把列压没。
+        // 宽度量化到 4px 的整数倍：拖动窗口改变宽度时，只有跨过整档才需要
+        // 重新测量行高，否则 5000 行 × 每像素一次重排会把界面拖死。
+        let cell_w = ((avail - time_w - gap * 2.0) / 2.0).max(60.0);
+        let cell_w = (cell_w / COLUMN_STEP).floor() * COLUMN_STEP;
+
+        Self {
+            time_w,
+            cell_w,
+            line_h,
+            gap,
+            font: mono,
+        }
+    }
+
+    /// 加上下留白后的整行高度。
+    fn row_height(&self, content_h: f32) -> f32 {
+        content_h.max(self.line_h) + ROW_PAD
+    }
+}
+
+/// 表头格子：在固定尺寸的格子里左对齐放一个文本控件。
+///
+/// 关键点：
+/// - 先 `allocate_exact_size` 占住整格，列宽才稳，不会被内容挤压；
+/// - 用 `new_child` 在这个矩形内绘制，它不会像 `scope_builder` 那样
+///   结束时把父级光标收回到内容宽度（`advance_cursor_after_rect(child.min_rect())`）；
+/// - 不能换回 `add_sized` / `put`：那两者会把控件在格子里居中，
+///   表头和数据行都会歪。
+fn header_cell(ui: &mut Ui, width: f32, height: f32, text: RichText) -> Response {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::TOP)),
+    );
+    child.add(egui::Label::new(text).halign(egui::Align::LEFT).wrap())
+}
+
+/// 数据格子：按列宽折行、超出行框的部分裁掉。
+///
+/// 直接用 `painter.layout` 出 galley 再 `painter.galley` 画，而不是交给 `Label`：
+/// 这样"测量"和"绘制"是**同一次排版**，行高必然一致（`Label` 会自己再建一份
+/// LayoutJob，同一个文本在字体缓存里就成了两份 galley）；
+/// 另外 `with_clip_rect` 保证内容绝不越过本行下边界，重测期间也不会压到下一行。
+fn paint_cell(ui: &mut Ui, width: f32, height: f32, text: String, color: Color32, font: &FontId) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
+    if text.is_empty() {
+        return;
+    }
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    let galley = painter.layout(text, font.clone(), color, width);
+    painter.galley(rect.min, galley, color);
+}
+
+/// 接收 / 发送两列的主色，兼作表头颜色。
+fn column_colors(visuals: &egui::Visuals) -> (Color32, Color32) {
+    if visuals.dark_mode {
+        (
+            Color32::from_rgb(150, 210, 255),
+            Color32::from_rgb(140, 230, 160),
+        )
+    } else {
+        (
+            Color32::from_rgb(0, 100, 170),
+            Color32::from_rgb(0, 130, 60),
+        )
+    }
+}
+
+/// 渲染一行：时间 + 接收单元格 + 发送单元格，中间画一条分隔线。
+fn console_row(ui: &mut Ui, console: &Console, row: &Row, layout: &ConsoleLayout, height: f32) {
+    let (rx_color, tx_color) = column_colors(ui.visuals());
+    let time_color = ui.visuals().weak_text_color();
+
+    let response = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = layout.gap;
+            if console.show_time {
+                paint_cell(
+                    ui,
+                    layout.time_w,
+                    height,
+                    row.time.clone(),
+                    time_color,
+                    &layout.font,
+                );
+            }
+            console_cell(
+                ui,
+                console,
+                row.rx.as_deref(),
+                layout.cell_w,
+                height,
+                rx_color,
+                &layout.font,
+            );
+            console_cell(
+                ui,
+                console,
+                row.tx.as_deref(),
+                layout.cell_w,
+                height,
+                tx_color,
+                &layout.font,
+            );
+        })
+        .response;
+
+    // 两列之间画一条淡竖线，空单元格时也能一眼看出左右归属
     if console.show_time {
-        job.append(
-            &format!("{} ", entry.time),
-            0.0,
-            egui::TextFormat {
-                font_id: font.clone(),
-                color: ui.visuals().weak_text_color(),
-                ..Default::default()
-            },
+        let x =
+            response.rect.left() + layout.time_w + layout.gap + layout.cell_w + layout.gap * 0.5;
+        let line = Stroke::new(1.0, ui.visuals().weak_text_color().gamma_multiply(0.25));
+        ui.painter().line_segment(
+            [
+                Pos2::new(x, response.rect.top() + 1.0),
+                Pos2::new(x, response.rect.bottom() - 1.0),
+            ],
+            line,
         );
     }
-    job.append(
-        &format!("{} ", entry.dir.label()),
-        0.0,
-        egui::TextFormat {
-            font_id: font.clone(),
-            color: dir_color,
-            ..Default::default()
-        },
-    );
-    job.append(
-        &console.render_body(entry),
-        0.0,
-        egui::TextFormat {
-            font_id: font,
-            color: body_color,
-            ..Default::default()
-        },
-    );
+}
 
-    // extend：不换行，配合 ScrollArea::both 横向滚动。
-    ui.add(egui::Label::new(job).extend());
+/// 画一个单元格：按列宽折行，放不下就自动换行，而不是截断。
+fn console_cell(
+    ui: &mut Ui,
+    console: &Console,
+    bytes: Option<&[u8]>,
+    width: f32,
+    height: f32,
+    color: Color32,
+    font: &FontId,
+) {
+    let text = match bytes {
+        Some(bytes) => console.render_body(bytes),
+        None => String::new(),
+    };
+    paint_cell(ui, width, height, text, color, font);
 }
 
 #[cfg(test)]

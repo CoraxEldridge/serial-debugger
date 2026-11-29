@@ -1,0 +1,19 @@
+# 静态链接 MSVC 的 C 运行库。
+#
+# 效果：产物不再依赖 VCRUNTIME140.dll / api-ms-win-crt-*.dll，
+# 拷到任意 Windows 机器双击即可运行，不必先装 "Microsoft Visual C++ 运行库"。
+#
+# 为什么写在这里而不是 Cargo.toml：
+# Cargo 不支持在 Cargo.toml 里给 target 设 rustflags，只认配置文件
+# （`.cargo/config.toml`）里的 `[target.<triple>]` 或环境变量 RUSTFLAGS。
+#
+# 代价：exe 会大几 MB（CRT 静态进来），换来的是真正单文件、零依赖。
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.i686-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
