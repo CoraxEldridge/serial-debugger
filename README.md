@@ -98,6 +98,10 @@ serial-debugger.exe --selftest
 serial-debugger.exe --selftest --port COM9
 ```
 
+> release 版是 GUI 子系统（`windows_subsystem = "windows"`），Windows 不会自动给它控制台。
+> 所以程序在这两个参数下会自己处理输出：优先尊重重定向（`> 文件`），否则接管父进程的控制台；
+> 完全没有控制台时会新开一个窗口，并在结束前等你按回车 —— 不会再出现“运行了但什么都没有”。
+
 输出示例：
 
 ```

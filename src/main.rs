@@ -33,12 +33,32 @@ fn main() {
     install_crash_handler();
     let args: Vec<String> = std::env::args().skip(1).collect();
 
-    if args.iter().any(|a| a == "-h" || a == "--help") {
+    let wants_help = args.iter().any(|a| a == "-h" || a == "--help");
+    let wants_selftest = args.iter().any(|a| a == "--selftest");
+
+    // 命令行用法要先给自己弄到一个控制台，否则 println! 的输出会凭空消失。
+    let console = if wants_help || wants_selftest {
+        console_for_cli()
+    } else {
+        ConsoleState::Ready
+    };
+
+    if wants_help {
         print_help();
+        wait_for_enter(console);
         return;
     }
-    if args.iter().any(|a| a == "--selftest") {
-        std::process::exit(selftest(&args));
+    if wants_selftest {
+        if console == ConsoleState::Unavailable {
+            show_message(
+                "串口调试工具",
+                "无法打开控制台来显示自检结果。\n请在 cmd 或 PowerShell 里运行：\n\n\
+                 serial-debugger.exe --selftest > selftest.txt",
+            );
+        }
+        let code = selftest(&args);
+        wait_for_enter(console);
+        std::process::exit(code);
     }
 
     let forced = match forced_renderer(&args) {
@@ -233,6 +253,136 @@ fn show_message(title: &str, text: &str) {
 #[cfg(not(windows))]
 fn show_message(title: &str, text: &str) {
     eprintln!("{title}: {text}");
+}
+
+/// 命令行用法下，标准输出的可用状态。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConsoleState {
+    /// 已经能输出（stdout 被重定向，或进程本来就有控制台）。
+    Ready,
+    /// 我们自己弹了一个控制台窗口：退出前必须停一下，否则窗口一闪就没。
+    Created,
+    /// 实在拿不到输出通道。
+    Unavailable,
+}
+
+/// 让 `--selftest` / `--help` 的输出真的能被看见。
+///
+/// release 版是 GUI 子系统（`windows_subsystem = "windows"`），Windows **不会**
+/// 给它控制台。此时 `println!` 写到一个不可用的句柄上、直接被丢弃，
+/// 于是从 cmd / PowerShell 里运行看起来就是"完全没有输出"；
+/// 只有把 stdout 重定向到文件或管道时才正常（这也是它以前"能用"的原因）。
+///
+/// 这里分三种情况处理：重定向优先（不抢）；否则接管父进程的控制台；
+/// 再不行就自己开一个控制台窗口。
+#[cfg(windows)]
+fn console_for_cli() -> ConsoleState {
+    use std::ptr;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(which: u32) -> *mut core::ffi::c_void;
+        fn SetStdHandle(which: u32, handle: *mut core::ffi::c_void) -> i32;
+        fn GetFileType(handle: *mut core::ffi::c_void) -> u32;
+        fn GetConsoleWindow() -> *mut core::ffi::c_void;
+        fn AttachConsole(process_id: u32) -> i32;
+        fn AllocConsole() -> i32;
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: *mut core::ffi::c_void,
+            disposition: u32,
+            flags: u32,
+            template: *mut core::ffi::c_void,
+        ) -> *mut core::ffi::c_void;
+    }
+
+    const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6;
+    const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
+    const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4;
+    const FILE_TYPE_DISK: u32 = 1;
+    const FILE_TYPE_PIPE: u32 = 3;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_READ: u32 = 1;
+    const FILE_SHARE_WRITE: u32 = 2;
+    const OPEN_EXISTING: u32 = 3;
+    const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+
+    unsafe {
+        // 已经被重定向到文件 / 管道：尊重重定向，别往控制台上抢
+        let current = GetStdHandle(STD_OUTPUT_HANDLE);
+        if !current.is_null() {
+            let kind = GetFileType(current);
+            if kind == FILE_TYPE_DISK || kind == FILE_TYPE_PIPE {
+                return ConsoleState::Ready;
+            }
+        }
+
+        let mut created = false;
+        if GetConsoleWindow().is_null() && AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            if AllocConsole() == 0 {
+                return ConsoleState::Unavailable;
+            }
+            created = true;
+        }
+
+        // 把 std 句柄接到控制台上。Rust 的 println! 是首次使用时懒取
+        // GetStdHandle 的，所以在这里设置之后就都写得进来了。
+        let name: Vec<u16> = "CONOUT$\0".encode_utf16().collect();
+        let out = CreateFileW(
+            name.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            ptr::null_mut(),
+            OPEN_EXISTING,
+            0,
+            ptr::null_mut(),
+        );
+        // INVALID_HANDLE_VALUE 是 -1
+        if out != usize::MAX as *mut core::ffi::c_void {
+            SetStdHandle(STD_OUTPUT_HANDLE, out);
+            SetStdHandle(STD_ERROR_HANDLE, out);
+        }
+
+        if created {
+            let name: Vec<u16> = "CONIN$\0".encode_utf16().collect();
+            let input = CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                ptr::null_mut(),
+                OPEN_EXISTING,
+                0,
+                ptr::null_mut(),
+            );
+            if input != usize::MAX as *mut core::ffi::c_void {
+                SetStdHandle(STD_INPUT_HANDLE, input);
+            }
+        }
+
+        if created {
+            ConsoleState::Created
+        } else {
+            ConsoleState::Ready
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn console_for_cli() -> ConsoleState {
+    ConsoleState::Ready
+}
+
+/// 自建控制台时停一下，否则用户来不及看输出（双击运行尤其明显）。
+fn wait_for_enter(state: ConsoleState) {
+    if state == ConsoleState::Created {
+        println!();
+        println!("按回车键退出…");
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+    }
 }
 
 fn print_help() {
