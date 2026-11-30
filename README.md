@@ -2,7 +2,7 @@
 
 Rust 写的桌面串口调试工具，Windows / macOS / Linux 通用。界面用 egui（eframe），串口用 serialport。
 
-替代 SSCOM / 友善串口助手这一类工具的常用功能：收发监视（文本 / HEX）、非标准波特率、DTR/RTS 控制、定时发送、按行拆分、日志导出、配置持久化。
+拥有这一类工具的常用功能（收发监视（文本 / HEX）、非标准波特率、DTR/RTS 控制、定时发送、按行拆分、日志导出、配置持久化），并做到更好性能。
 
 ![界面截图](docs/screenshot.png)
 
@@ -26,8 +26,6 @@ exe 静态链接了 MSVC 的 C 运行库（`.cargo/config.toml` 里的 `-C targe
 - Linux/macOS：`$XDG_CONFIG_HOME/SerialDebugger/settings.json`（或 `~/.config/...`）
 
 ## 功能
-
-**开始 / 结束按钮**：图标由 `egui::Painter` 现画（未连接是实心三角形，已连接是圆角方块），不用字体里的 ▶ / ■ 等现成字形，因此不随系统字体与 emoji 字体变化，任何缩放下都是矢量清晰。
 
 **串口配置**
 
@@ -155,7 +153,7 @@ cargo test      # 17 个单元测试：HEX 往返、按行拆分、暂停计数�
 cargo clippy --all-targets   # 无警告
 ```
 
-已用真实 USB 串口设备（COM9，Pico 类设备）验证：写入 26 字节并完整读回、GUI 内打开/发送、文本与 HEX 视图渲染、定时与日志导出。
+已用真实 USB 串口设备验证：写入 26 字节并完整读回、GUI 内打开/发送、文本与 HEX 视图渲染、定时与日志导出。
 
 ## 已知限制
 
