@@ -81,8 +81,14 @@ release 版是 Windows 无控制台程序，任何启动错误默认都看不见
    拿不到显卡适配器（老驱动、虚拟机、远程桌面最常见）。
 3. 看 `%LOCALAPPDATA%\SerialDebugger\crash.log`，里面会有具体失败原因。
 
-程序启动时会按 **wgpu → glow** 顺序自动回退，两个都失败才会弹错误框；也可以用
-`--renderer` 或环境变量 `SD_RENDERER` 手动指定（`wgpu` / `glow`）。
+程序默认用 **OpenGL(glow)** 开窗口 —— 它最不挑机器（老驱动、虚拟机都能用）。万一这台机器上
+GL 起不来（例如某些虚拟机 / 远程桌面只提供 GL 1.1），程序会自动带上 `--renderer wgpu`
+**重启自己**再试一次；两个都失败才会弹错误框。
+
+> 为什么是"重启自己"而不是在一个进程里挨个试：winit 的事件循环在一个进程里只能建一次
+> （第二次直接返回 `RecreationAttempt`），所以换后端必须换进程。
+
+也可以用 `--renderer` 或环境变量 `SD_RENDERER` 手动指定（`wgpu` / `glow`）。
 
 ## 无界面自检
 

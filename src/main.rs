@@ -69,94 +69,178 @@ fn main() {
         }
     };
 
+    let order = backend_order(forced);
+    let backend = order[0];
     let settings = Settings::load();
-    if let Err(msg) = run_gui(settings, forced) {
-        show_message("串口调试工具：无法启动界面", &msg);
-        std::process::exit(1);
+
+    match run_gui(settings, backend) {
+        Ok(()) => {}
+        Err(err) => {
+            // 记下是哪个后端、因为什么失败，便于事后排查
+            let _ = write_crash_log(&err);
+            let next = fallback_backend(&order, std::env::var_os(RETRY_ENV).is_some());
+            if let Some(next) = next {
+                match restart_with_renderer(next) {
+                    // 子进程接手窗口，父进程直接退出
+                    Ok(()) => return,
+                    Err(e) => {
+                        let msg = startup_error(&format!(
+                            "{err}\n\n自动切换到 {} 时无法启动新进程：{e}",
+                            renderer_label(next)
+                        ));
+                        show_message("串口调试工具：无法启动界面", &msg);
+                        std::process::exit(1);
+                    }
+                }
+            }
+            show_message("串口调试工具：无法启动界面", &startup_error(&err));
+            std::process::exit(1);
+        }
     }
 }
 
-/// 依次尝试渲染后端，全部失败时返回给人看的错误说明。
+/// 已经为“换后端”重启过一次的标记，防止来回重启。
+const RETRY_ENV: &str = "SD_BACKEND_RETRY";
+
+/// 仅调试构建：用 `SD_SIMULATE_FAIL=glow,wgpu` 模拟某个后端启动失败。
 ///
-/// 为什么需要这个：eframe 默认只编 wgpu，而 wgpu 在部分老显卡、虚拟机、
-/// 远程桌面里拿不到适配器会直接失败。release 又是无控制台的 Windows 程序，
-/// 失败等于"双击没反应"。这里改成 wgpu 不行就换 glow(OpenGL)，
-/// 并保证任何失败都能弹窗说明。
-fn run_gui(settings: Settings, forced: Option<eframe::Renderer>) -> Result<(), String> {
-    let backends: Vec<eframe::Renderer> = match forced {
-        Some(r) => vec![r],
-        None => vec![eframe::Renderer::Wgpu, eframe::Renderer::Glow],
+/// 存在的理由：真机上"wgpu 拿不到适配器"很难复现，而这段回退逻辑以前就是
+/// 因为没法验证才写错的（同一进程重建事件循环必然失败）。
+#[cfg(debug_assertions)]
+fn simulated_failure(backend: eframe::Renderer) -> Option<String> {
+    let spec = std::env::var("SD_SIMULATE_FAIL").ok()?;
+    let name = renderer_arg(backend);
+    spec.split(',')
+        .any(|s| s.trim().eq_ignore_ascii_case(name))
+        .then(|| format!("（调试模拟）{} 后端启动失败", renderer_label(backend)))
+}
+
+#[cfg(not(debug_assertions))]
+fn simulated_failure(_backend: eframe::Renderer) -> Option<String> {
+    None
+}
+
+/// 启动界面。`Err` 表示这个渲染后端没能起来。
+///
+/// 注意这里**只跑一个后端**：eframe 建窗口前会先建 winit 事件循环，而 winit 0.30
+/// 的事件循环是进程级单例（`EVENT_LOOP_CREATED` 静态标志），第二次
+/// `EventLoop::build()` 会直接返回 `RecreationAttempt`。
+/// 所以在同一个进程里"wgpu 失败再试 glow"是注定失败的——换后端只能换进程，
+/// 见 [`restart_with_renderer`]。
+fn run_gui(settings: Settings, backend: eframe::Renderer) -> Result<(), String> {
+    // 仅调试构建：可以用 SD_SIMULATE_FAIL=glow,wgpu 模拟后端失败，
+    // 用来验证"换后端重启"这条路径（release 里这段代码不存在）。
+    if let Some(err) = simulated_failure(backend) {
+        return Err(err);
+    }
+
+    // 限制在合理范围内，避免上次最大化退出后恢复出一个超屏窗口。
+    let size = settings
+        .window_size
+        .map(|[w, h]| [w.clamp(900.0, 4096.0), h.clamp(560.0, 2400.0)])
+        .unwrap_or([1200.0, 800.0]);
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size(size)
+            .with_min_inner_size([900.0, 560.0])
+            .with_title("串口调试工具"),
+        renderer: backend,
+        centered: true,
+        ..Default::default()
     };
 
-    let result = attempt_backends(backends, |backend| {
-        // 限制在合理范围内，避免上次最大化退出后恢复出一个超屏窗口。
-        let size = settings
-            .window_size
-            .map(|[w, h]| [w.clamp(900.0, 4096.0), h.clamp(560.0, 2400.0)])
-            .unwrap_or([1200.0, 800.0]);
+    // 渲染后端初始化失败时，eframe 可能返回 Err，也可能直接 panic，两种都要算失败。
+    let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let settings = settings.clone();
+        eframe::run_native(
+            "串口调试工具",
+            options,
+            Box::new(move |cc| Ok(Box::new(app::SerialApp::new(cc, settings)))),
+        )
+    }));
 
-        let options = eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default()
-                .with_inner_size(size)
-                .with_min_inner_size([900.0, 560.0])
-                .with_title("串口调试工具"),
-            renderer: backend,
-            centered: true,
-            ..Default::default()
-        };
-
-        // 渲染后端初始化失败时，eframe 可能返回 Err，也可能直接 panic，
-        // 两种情况都要能落到"换下一个后端"。
-        let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let settings = settings.clone();
-            eframe::run_native(
-                "串口调试工具",
-                options,
-                Box::new(move |cc| Ok(Box::new(app::SerialApp::new(cc, settings)))),
-            )
-        }));
-
-        match attempt {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(format!("{backend} 后端启动失败: {e}")),
-            Err(_) => Err(format!("{backend} 后端启动时崩溃")),
-        }
-    });
-
-    if result.is_err() {
-        let _ = write_crash_log(&result.clone().unwrap_err());
+    match attempt {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(format!("{} 后端启动失败: {e}", renderer_label(backend))),
+        Err(_) => Err(format!("{} 后端启动时崩溃", renderer_label(backend))),
     }
-    result
 }
 
-/// 按顺序尝试每个后端，第一个成功就返回；全失败返回汇总说明。
+/// 后端尝试顺序。
 ///
-/// 抽出来是为了能脱离 GUI 单测回退逻辑（见下方 tests）。
-fn attempt_backends<F>(backends: Vec<eframe::Renderer>, mut attempt: F) -> Result<(), String>
-where
-    F: FnMut(eframe::Renderer) -> Result<(), String>,
-{
-    let mut errors: Vec<String> = Vec::new();
-    for backend in backends {
-        match attempt(backend) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                eprintln!("{e}");
-                errors.push(e);
-            }
-        }
+/// 默认先 OpenGL(glow)：它最不挑机器，老驱动、虚拟机、远程桌面基本都能用；
+/// wgpu 依赖 DX12/Vulkan，在老显卡上拿不到适配器就会失败——正是这类机器
+/// 需要回退。显式 `--renderer` 时只跑指定的那一个，尊重用户选择。
+fn backend_order(forced: Option<eframe::Renderer>) -> Vec<eframe::Renderer> {
+    match forced {
+        Some(r) => vec![r],
+        None => vec![eframe::Renderer::Glow, eframe::Renderer::Wgpu],
     }
+}
 
-    let mut msg = String::from("两个渲染后端都没能启动界面：\n");
-    for e in &errors {
-        msg.push_str("· ");
-        msg.push_str(e);
-        msg.push('\n');
+/// 还该不该换下一个后端（已经重启过就不再折腾，避免无限循环）。
+fn fallback_backend(order: &[eframe::Renderer], already_retried: bool) -> Option<eframe::Renderer> {
+    if already_retried {
+        return None;
     }
-    msg.push_str("\n常见原因：显卡驱动过旧、虚拟机 / 远程桌面没有 GPU 加速。\n");
-    msg.push_str("可以试试更新显卡驱动，或用 --renderer glow 指定后端。\n");
-    msg.push_str(&format!("\n诊断日志：{}", crash_log_path().display()));
-    Err(msg)
+    order.get(1).copied()
+}
+
+/// 传给 `--renderer` 的参数值。
+fn renderer_arg(renderer: eframe::Renderer) -> &'static str {
+    match renderer {
+        eframe::Renderer::Glow => "glow",
+        eframe::Renderer::Wgpu => "wgpu",
+    }
+}
+
+/// 给人看的后端名字。
+fn renderer_label(renderer: eframe::Renderer) -> &'static str {
+    match renderer {
+        eframe::Renderer::Glow => "OpenGL (glow)",
+        eframe::Renderer::Wgpu => "wgpu",
+    }
+}
+
+/// 换后端重启自己：新进程带 `--renderer <next>` 和重试标记。
+fn restart_with_renderer(next: eframe::Renderer) -> std::io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(restart_args(&args, next));
+    cmd.env(RETRY_ENV, "1");
+    cmd.spawn()?;
+    Ok(())
+}
+
+/// 重启时的参数：去掉已有的 `--renderer X`，再追加新的。
+fn restart_args(args: &[String], next: eframe::Renderer) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len() + 2);
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--renderer" {
+            i += 2; // 连同它的值一起丢掉
+            continue;
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    out.push("--renderer".to_owned());
+    out.push(renderer_arg(next).to_owned());
+    out
+}
+
+/// 两个后端都失败时给用户看的说明。
+fn startup_error(err: &str) -> String {
+    format!(
+        "{err}\n\n\
+         已尝试自动切换到另一个渲染后端，仍然没能启动界面。\n\
+         常见原因：显卡驱动过旧、虚拟机 / 远程桌面没有 GPU 加速、缺少 OpenGL 3.3。\n\
+         可以手动指定后端再试：serial-debugger.exe --renderer glow（或 --renderer wgpu）。\n\
+         \n诊断日志：{}",
+        crash_log_path().display()
+    )
 }
 
 /// 解析 `--renderer <wgpu|glow>` 或环境变量 `SD_RENDERER`。
@@ -192,8 +276,23 @@ fn crash_log_path() -> std::path::PathBuf {
 fn write_crash_log(msg: &str) -> std::io::Result<()> {
     let path = crash_log_path();
     let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
-    std::fs::write(&path, format!("[{stamp}] {msg}\n"))?;
-    Ok(())
+    let line = format!("[{stamp}] {msg}\n");
+
+    // 追加而不是覆盖：换后端重启时，两次失败的原因都要留下。
+    // 文件长到 64 KB 就重建一次，避免长期使用后无限增长。
+    let small = std::fs::metadata(&path)
+        .map(|m| m.len() < 64 * 1024)
+        .unwrap_or(false);
+    if small {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        file.write_all(line.as_bytes())
+    } else {
+        std::fs::write(&path, line)
+    }
 }
 
 /// 装一个 panic 钩子：release 版没有控制台，panic 默认静默退出，
@@ -392,7 +491,7 @@ fn print_help() {
     println!("  serial-debugger              启动图形界面");
     println!("  serial-debugger --selftest   无界面自检（格式化 / 端口枚举）");
     println!("  serial-debugger --selftest --port COM3   额外做收发回环测试");
-    println!("  serial-debugger --renderer glow    强制用 OpenGL 后端（默认先试 wgpu）");
+    println!("  serial-debugger --renderer wgpu   强制用 wgpu 后端（默认先用 OpenGL/glow）");
     println!("  serial-debugger --help       显示本帮助");
     println!();
     println!("界面快捷键:");
@@ -553,45 +652,90 @@ mod tests {
         assert!(forced_renderer(&bad).is_err());
     }
 
-    /// wgpu 拿不到适配器时（老显卡 / 虚拟机），应自动回退到 glow。
+    /// 默认先用 OpenGL(glow)，再不济才是 wgpu —— 老显卡 / 虚拟机基本都是
+    /// wgpu 拿不到适配器，所以把兼容性最好的那个放前面。
     #[test]
-    fn falls_back_to_glow_when_wgpu_fails() {
-        let mut tried = Vec::new();
-        let result = attempt_backends(
-            vec![eframe::Renderer::Wgpu, eframe::Renderer::Glow],
-            |backend| {
-                tried.push(backend);
-                match backend {
-                    eframe::Renderer::Wgpu => Err("wgpu 后端启动失败: no adapter".to_owned()),
-                    _ => Ok(()),
-                }
-            },
+    fn default_order_puts_glow_first() {
+        assert_eq!(
+            backend_order(None),
+            vec![eframe::Renderer::Glow, eframe::Renderer::Wgpu]
         );
-        assert!(result.is_ok());
-        assert_eq!(tried, vec![eframe::Renderer::Wgpu, eframe::Renderer::Glow]);
     }
 
-    /// 手动指定后端时不要偷偷换别的。
+    /// 手动指定后端时只跑那一个，不偷偷换。
     #[test]
     fn forced_backend_is_not_replaced() {
-        let mut tried = Vec::new();
-        let result = attempt_backends(vec![eframe::Renderer::Wgpu], |backend| {
-            tried.push(backend);
-            Err("boom".to_owned())
-        });
-        assert!(result.is_err());
-        assert_eq!(tried, vec![eframe::Renderer::Wgpu]);
+        assert_eq!(
+            backend_order(Some(eframe::Renderer::Wgpu)),
+            vec![eframe::Renderer::Wgpu]
+        );
+        // 只有一个候选时没有可回退的
+        let only = backend_order(Some(eframe::Renderer::Glow));
+        assert_eq!(fallback_backend(&only, false), None);
     }
 
-    /// 两个都失败时，错误信息要同时包含两边的原因，方便用户反馈。
+    /// 有备选就换；已经重启过一次就不再折腾，避免两个进程来回重启。
     #[test]
-    fn both_failing_reports_both() {
-        let result = attempt_backends(
-            vec![eframe::Renderer::Wgpu, eframe::Renderer::Glow],
-            |backend| Err(format!("{backend}: 挂了")),
+    fn fallback_restarts_at_most_once() {
+        let order = backend_order(None);
+        assert_eq!(
+            fallback_backend(&order, false),
+            Some(eframe::Renderer::Wgpu)
         );
-        let msg = result.unwrap_err();
-        assert!(msg.contains("wgpu"), "{msg}");
-        assert!(msg.contains("glow"), "{msg}");
+        assert_eq!(fallback_backend(&order, true), None);
+    }
+
+    /// 重启时要把旧的 `--renderer X` 换掉，其它参数原样保留。
+    #[test]
+    fn restart_args_replace_renderer_flag() {
+        let args = vec![
+            "--renderer".to_owned(),
+            "wgpu".to_owned(),
+            "--foo".to_owned(),
+        ];
+        assert_eq!(
+            restart_args(&args, eframe::Renderer::Glow),
+            vec![
+                "--foo".to_owned(),
+                "--renderer".to_owned(),
+                "glow".to_owned()
+            ]
+        );
+
+        // 原本没带 --renderer 就直接追加
+        let plain = vec!["--bar".to_owned()];
+        assert_eq!(
+            restart_args(&plain, eframe::Renderer::Wgpu),
+            vec![
+                "--bar".to_owned(),
+                "--renderer".to_owned(),
+                "wgpu".to_owned()
+            ]
+        );
+
+        // 结尾残缺的 `--renderer` 不能变成越界 panic
+        let dangling = vec!["--renderer".to_owned()];
+        assert_eq!(
+            restart_args(&dangling, eframe::Renderer::Glow),
+            vec!["--renderer".to_owned(), "glow".to_owned()]
+        );
+    }
+
+    /// 传回 `--renderer` 的值必须能被自己解析回来（否则重启会陷入死循环）。
+    #[test]
+    fn renderer_arg_roundtrips() {
+        for renderer in [eframe::Renderer::Glow, eframe::Renderer::Wgpu] {
+            let args = vec!["--renderer".to_owned(), renderer_arg(renderer).to_owned()];
+            assert_eq!(forced_renderer(&args).unwrap(), Some(renderer));
+        }
+    }
+
+    /// 最终错误信息要能指导用户，且带上日志路径。
+    #[test]
+    fn startup_error_is_actionable() {
+        let msg = startup_error("OpenGL (glow) 后端启动失败: no context");
+        assert!(msg.contains("no context"), "{msg}");
+        assert!(msg.contains("--renderer glow"), "{msg}");
+        assert!(msg.contains("crash.log"), "{msg}");
     }
 }
