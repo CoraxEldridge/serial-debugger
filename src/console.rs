@@ -114,6 +114,8 @@ pub struct Console {
     partial: Vec<u8>,
     /// 高度缓存对应的 (列宽位模式, 是否 HEX 显示)。
     wrap_key: Option<(u32, bool)>,
+    /// 当前布局下尚未测量的行数；0 时 `ensure_heights` 可 O(1) 返回。
+    unmeasured_heights: usize,
 }
 
 impl Default for Console {
@@ -132,6 +134,7 @@ impl Default for Console {
             auto_scroll: true,
             partial: Vec::new(),
             wrap_key: None,
+            unmeasured_heights: 0,
         }
     }
 }
@@ -151,6 +154,7 @@ impl Console {
         self.rows.clear();
         self.partial.clear();
         self.held_bytes = 0;
+        self.unmeasured_heights = 0;
     }
 
     /// 记录一段接收数据。
@@ -219,7 +223,12 @@ impl Console {
         {
             self.held_bytes += bytes.len();
             last.rx = Some(bytes);
-            last.height = 0.0; // 内容变了，高度要重新量
+            if last.height > 0.0 {
+                last.height = 0.0;
+                if self.wrap_key.is_some() {
+                    self.unmeasured_heights += 1;
+                }
+            }
             return;
         }
         let mut row = Row::new(stamp);
@@ -235,7 +244,12 @@ impl Console {
         {
             self.held_bytes += bytes.len();
             last.tx = Some(bytes);
-            last.height = 0.0;
+            if last.height > 0.0 {
+                last.height = 0.0;
+                if self.wrap_key.is_some() {
+                    self.unmeasured_heights += 1;
+                }
+            }
             return;
         }
         let mut row = Row::new(stamp);
@@ -247,6 +261,9 @@ impl Console {
         // 高度交给 ensure_heights 用真实排版量，这里先标记为未测量
         self.held_bytes += row.bytes();
         self.rows.push_back(row);
+        if self.wrap_key.is_some() {
+            self.unmeasured_heights += 1;
+        }
         // 行数与字节数双重上限：至少保留刚写进来的这一行
         while self.rows.len() > 1
             && (self.rows.len() > self.max_rows || self.held_bytes > self.max_bytes)
@@ -255,6 +272,9 @@ impl Console {
                 break;
             };
             self.held_bytes = self.held_bytes.saturating_sub(front.bytes());
+            if self.wrap_key.is_some() && front.height <= 0.0 {
+                self.unmeasured_heights = self.unmeasured_heights.saturating_sub(1);
+            }
         }
     }
 
@@ -279,21 +299,24 @@ impl Console {
             for row in &mut self.rows {
                 row.height = 0.0;
             }
+            self.unmeasured_heights = self.rows.len();
         }
-        if budget == 0 {
+        // Once every row is measured, avoid scanning the entire retained history on
+        // every repaint (up to 5000 rows, even while the monitor is otherwise idle).
+        if budget == 0 || self.unmeasured_heights == 0 {
             return;
         }
 
-        // 先收集待测行号（新 -> 旧），再测量，最后写回：避免同时可变 / 不可变借用 self
-        let pending: Vec<usize> = self
-            .rows
-            .iter()
-            .enumerate()
-            .rev()
-            .filter(|(_, row)| row.height <= 0.0)
-            .map(|(idx, _)| idx)
-            .take(budget)
-            .collect();
+        // 待测数量已知。倒序找最新的未测行，避免每帧 enumerate/filter 扫描全部历史。
+        let mut pending = Vec::with_capacity(budget.min(self.unmeasured_heights));
+        for idx in (0..self.rows.len()).rev() {
+            if self.rows[idx].height <= 0.0 {
+                pending.push(idx);
+                if pending.len() >= budget {
+                    break;
+                }
+            }
+        }
         if pending.is_empty() {
             return;
         }
@@ -314,6 +337,7 @@ impl Console {
             .collect();
         for (idx, h) in measured {
             self.rows[idx].height = h;
+            self.unmeasured_heights = self.unmeasured_heights.saturating_sub(1);
         }
     }
 
@@ -327,31 +351,33 @@ impl Console {
     /// 保持"一个方向一行"的扁平格式，方便 grep 与对 diff；双列只是界面呈现方式。
     pub fn export_log(&self) -> String {
         let mut out = String::with_capacity(self.rows.len() * 80);
+        use std::fmt::Write as _;
         out.push_str("# 串口调试日志\n");
-        out.push_str(&format!(
-            "# 导出时间: {}  行数: {}  RX {} 字节  TX {} 字节\n",
+        let _ = writeln!(
+            out,
+            "# 导出时间: {}  行数: {}  RX {} 字节  TX {} 字节",
             chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
             self.rows.len(),
             self.rx_bytes,
             self.tx_bytes
-        ));
+        );
         out.push_str("# 格式: [时间] 方向 HEX |文本|\n");
         for row in &self.rows {
             if let Some(bytes) = &row.rx {
-                out.push_str(&format!(
-                    "[{}] RX {} |{}|\n",
-                    row.time,
-                    format_hex(bytes),
-                    format_text(bytes)
-                ));
+                let _ = write!(out, "[{}] RX ", row.time);
+                write_hex_to(&mut out, bytes);
+                out.push_str(" |");
+                let lossy = String::from_utf8_lossy(bytes);
+                write_text_to(&mut out, &lossy);
+                out.push_str("|\n");
             }
             if let Some(bytes) = &row.tx {
-                out.push_str(&format!(
-                    "[{}] TX {} |{}|\n",
-                    row.time,
-                    format_hex(bytes),
-                    format_text(bytes)
-                ));
+                let _ = write!(out, "[{}] TX ", row.time);
+                write_hex_to(&mut out, bytes);
+                out.push_str(" |");
+                let lossy = String::from_utf8_lossy(bytes);
+                write_text_to(&mut out, &lossy);
+                out.push_str("|\n");
             }
         }
         out
@@ -370,14 +396,19 @@ fn body_text(bytes: &[u8], hex: bool) -> String {
 /// 字节转成 `AA BB CC` 形式的 HEX 字符串。
 pub fn format_hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 3);
+    write_hex_to(&mut s, bytes);
+    s
+}
+
+/// Append HEX to an existing output buffer without a second temporary allocation.
+fn write_hex_to(out: &mut String, bytes: &[u8]) {
     for (i, b) in bytes.iter().enumerate() {
         if i > 0 {
-            s.push(' ');
+            out.push(' ');
         }
-        s.push(HEX_UPPER[(b >> 4) as usize] as char);
-        s.push(HEX_UPPER[(b & 0x0f) as usize] as char);
+        out.push(HEX_UPPER[(b >> 4) as usize] as char);
+        out.push(HEX_UPPER[(b & 0x0f) as usize] as char);
     }
-    s
 }
 
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
@@ -386,16 +417,21 @@ const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 pub fn format_text(bytes: &[u8]) -> String {
     let lossy = String::from_utf8_lossy(bytes);
     let mut s = String::with_capacity(lossy.len());
-    for ch in lossy.chars() {
+    write_text_to(&mut s, &lossy);
+    s
+}
+
+/// Append the printable text projection into an existing String.
+fn write_text_to(out: &mut String, text: &str) {
+    for ch in text.chars() {
         if ch == '\t' {
-            s.push(' ');
+            out.push(' ');
         } else if ch.is_control() {
-            s.push('·');
+            out.push('·');
         } else {
-            s.push(ch);
+            out.push(ch);
         }
     }
-    s
 }
 
 /// 解析用户输入的 HEX 字符串。
@@ -644,10 +680,19 @@ mod tests {
         c.ensure_heights(50.0, false, 64, |_, _| 123.0);
         assert_eq!(c.rows[0].height, 123.0);
 
-        // 同一毫秒合并进来新内容时，该行高度要重新测量
+        // 同一毫秒合并进来新内容时，该行高度要重新测量，且待测计数保持同步。
         c.push_tx_at(b"x", "T1");
+        assert_eq!(c.unmeasured_heights, 1);
         c.ensure_heights(50.0, false, 64, |_, _| 7.0);
         assert_eq!(c.rows.back().unwrap().height, 7.0);
+        assert_eq!(c.unmeasured_heights, 0);
+
+        // 内容再次合并时，计数回到 1，重复/空闲测量不漏行。
+        c.push_tx_at(b"y", "T1");
+        assert_eq!(c.unmeasured_heights, 1);
+        c.ensure_heights(50.0, false, 64, |_, _| 8.0);
+        assert_eq!(c.rows.back().unwrap().height, 8.0);
+        assert_eq!(c.unmeasured_heights, 0);
     }
 
     /// 测量预算要生效，而且优先补给最新的行（自动滚动时用户看的就是底部）。
@@ -678,6 +723,7 @@ mod tests {
             .map(|(i, _)| i)
             .collect();
         assert_eq!(measured, vec![4, 5, 6, 7, 8, 9]);
+        assert_eq!(c.unmeasured_heights, 4);
     }
 
     /// 换列宽时全部失效，但每帧只补一部分，不会一帧量五千行。
@@ -696,6 +742,29 @@ mod tests {
         c.ensure_heights(80.0, false, 8, |_, _| 6.0);
         let done = c.rows.iter().filter(|r| r.height > 0.0).count();
         assert_eq!(done, 8, "换宽后这一帧只该量 8 行，实际 {done}");
+        assert_eq!(c.unmeasured_heights, 92);
+
+        // 先按后续帧预算补完缓存，再确认空闲帧 O(1) 返回。
+        while c.rows.iter().any(|row| row.height <= 0.0) {
+            c.ensure_heights(80.0, false, 8, |_, _| 6.0);
+        }
+        let calls = std::cell::Cell::new(0);
+        assert_eq!(c.unmeasured_heights, 0);
+        c.ensure_heights(80.0, false, 8, |_, _| {
+            calls.set(calls.get() + 1);
+            6.0
+        });
+        assert_eq!(calls.get(), 0, "已测量的行不应在空闲帧重复排版");
+
+        // 如果淘汰的是未测量行，计数随之减少，不能导致之后漏测。
+        c.max_rows = 8;
+        for i in 0..10u8 {
+            c.push_tx_at(&[b'x' + (i % 10)], "new");
+        }
+        assert_eq!(c.rows.len(), 8);
+        assert_eq!(c.unmeasured_heights, 8);
+        c.ensure_heights(80.0, false, 3, |_, _| 9.0);
+        assert_eq!(c.unmeasured_heights, 5);
     }
 
     /// 切行必须是线性的：一次回很多行时不能有 O(行数 × 字节数) 的退化。
@@ -761,5 +830,124 @@ mod tests {
         assert_eq!(human_bytes(1024), "1.0 KB");
         assert_eq!(human_bytes(1536), "1.5 KB");
         assert_eq!(format_duration(3661), "01:01:01");
+    }
+
+    /// Repeatable hot-path baseline. Run with:
+    /// cargo test --release console::tests::perf_console_hot_paths -- --ignored --nocapture
+    #[test]
+    #[ignore = "manual performance baseline"]
+    fn perf_console_hot_paths() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn report(label: &str, iterations: usize, f: impl FnMut()) {
+            let mut f = f;
+            f(); // warm-up
+            let start = Instant::now();
+            for _ in 0..iterations {
+                f();
+            }
+            let elapsed = start.elapsed();
+            eprintln!(
+                "PERF {label}: total={:.2}ms, per_iter={:.2}us ({:.1}ns), iterations={iterations}",
+                elapsed.as_secs_f64() * 1000.0,
+                elapsed.as_secs_f64() * 1_000_000.0 / iterations as f64,
+                elapsed.as_nanos() as f64 / iterations as f64,
+            );
+        }
+
+        let stamp = "12:34:56.789";
+        let line = vec![b'A'; 96];
+        let mut chunk = Vec::with_capacity(99 * 1024);
+        for _ in 0..1024 {
+            chunk.extend_from_slice(&line);
+            chunk.push(b'\n');
+        }
+        report("rx 99KiB / 1024 lines", 150, || {
+            let mut c = Console::default();
+            c.push_rx_at(black_box(&chunk), stamp);
+            black_box(c.rows.len());
+        });
+
+        let mut many_chunks = Vec::with_capacity(97 * 4096);
+        for _ in 0..4096 {
+            many_chunks.extend_from_slice(&line);
+            many_chunks.push(b'\n');
+        }
+        report("rx 4096 chunks / ~379KiB", 40, || {
+            let mut c = Console::default();
+            for part in many_chunks.chunks(97) {
+                c.push_rx_at(black_box(part), stamp);
+            }
+            black_box(c.rows.len());
+        });
+
+        let binary: Vec<u8> = (0..4096).map(|i| (i % 256) as u8).collect();
+        report("format HEX 4KiB", 1000, || {
+            black_box(format_hex(black_box(&binary)));
+        });
+        report("format text 4KiB", 1000, || {
+            black_box(format_text(black_box(&binary)));
+        });
+
+        let mut c = Console::default();
+        for i in 0..5000 {
+            c.push_rx_at(
+                &line,
+                if i % 2 == 0 {
+                    "12:34:56.789"
+                } else {
+                    "12:34:56.790"
+                },
+            );
+        }
+        let log_start = Instant::now();
+        for _ in 0..100 {
+            black_box(c.export_log());
+        }
+        let log_elapsed = log_start.elapsed();
+        eprintln!(
+            "PERF export log 5000 rows: total={:.2}ms, per_iter={:.2}us ({:.1}ns), iterations=100",
+            log_elapsed.as_secs_f64() * 1000.0,
+            log_elapsed.as_secs_f64() * 10.0,
+            log_elapsed.as_nanos() as f64 / 100.0,
+        );
+
+        let mut measured = Console::default();
+        for i in 0..5000 {
+            measured.push_tx_at(
+                &line,
+                if i % 2 == 0 {
+                    "12:34:56.789"
+                } else {
+                    "12:34:56.790"
+                },
+            );
+        }
+        measured.ensure_heights(640.0, false, usize::MAX, |text, _| text.len() as f32);
+        report("old cached scan 5000 rows", 1000, || {
+            black_box(measured.rows.iter().filter(|row| row.height <= 0.0).count());
+        });
+        report("new cached ensure 5000 rows", 1000, || {
+            measured.ensure_heights(640.0, false, 256, |text, _| text.len() as f32);
+            black_box(measured.rows.len());
+        });
+
+        // Cold measurement: each iteration includes all 5000 row measurements.
+        report("ensure heights cold 5000 rows", 100, || {
+            let mut frame = Console::default();
+            for i in 0..5000 {
+                frame.push_tx_at(
+                    &line,
+                    if i % 2 == 0 {
+                        "12:34:56.789"
+                    } else {
+                        "12:34:56.790"
+                    },
+                );
+            }
+            frame.ensure_heights(640.0, false, usize::MAX, |text, _| text.len() as f32);
+            black_box(frame.rows.len());
+        });
     }
 }

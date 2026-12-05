@@ -472,11 +472,11 @@ impl SerialLink {
         }
     }
 
-    /// 取出最多 `max` 条待处理事件。
-    pub fn poll(&mut self, max: usize) -> Vec<LinkEvent> {
-        let mut out = Vec::new();
+    /// 将最多 `max` 个事件追加到调用方复用的缓冲区，避免每次轮询分配新 Vec。
+    pub fn poll_into(&mut self, max: usize, out: &mut Vec<LinkEvent>) {
+        out.clear();
         let Some(rx) = self.events.as_ref() else {
-            return out;
+            return;
         };
         for _ in 0..max {
             match rx.try_recv() {
@@ -484,6 +484,12 @@ impl SerialLink {
                 Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
             }
         }
+    }
+
+    /// 兼容非热路径调用。
+    pub fn poll(&mut self, max: usize) -> Vec<LinkEvent> {
+        let mut out = Vec::new();
+        self.poll_into(max, &mut out);
         out
     }
 

@@ -24,6 +24,8 @@ const STATUS_TTL: Duration = Duration::from_secs(8);
 const MODEM_REFRESH: Duration = Duration::from_millis(300);
 /// 每帧最多补测多少行高度：接收洪水或拖动窗口时，别让排版占满整帧。
 const MEASURE_BUDGET: usize = 256;
+/// 拖动窗口 / 调整 HEX 布局后，等尺寸稳定再启动批量行高重排。
+const LAYOUT_SETTLE: Duration = Duration::from_millis(140);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -135,6 +137,9 @@ pub struct SerialApp {
     prefix_buf: Vec<f32>,
     /// "待发 N 字节"的缓存，避免每帧重新解析 HEX 输入。
     payload_cache: Option<PayloadCache>,
+    /// 当前监视区布局键与最后变化时间，供 resize debounce 使用。
+    measure_layout_key: Option<(u32, bool)>,
+    layout_changed_at: Option<Instant>,
 }
 
 /// 待发字节数的缓存条目。
@@ -151,6 +156,47 @@ fn payload_key(text: &str, hex: bool, ending: LineEnding) -> u64 {
     hex.hash(&mut h);
     ending.hash(&mut h);
     h.finish()
+}
+
+/// 判断本帧是否要执行监视区行高重排。
+///
+/// - 首次布局、切换 HEX/文本：立即重排，用户马上看到正确排版；
+/// - 列宽变化（拖动窗口）：只记下变化时间并跳过，等宽度稳定
+///   [`LAYOUT_SETTLE`] 后再重排，避免每跨一个 4 px 量化档就把
+///   全部行高缓存作废、在 UI 线程里反复排版。
+fn measure_due(
+    seen: &mut Option<(u32, bool)>,
+    changed_at: &mut Option<Instant>,
+    key: (u32, bool),
+    hex: bool,
+    now: Instant,
+) -> bool {
+    match *seen {
+        None => {
+            *seen = Some(key);
+            *changed_at = None;
+            true
+        }
+        // HEX / 文本切换会改变文字内容，必须当场重排。
+        Some((_, previous_hex)) if previous_hex != hex => {
+            *seen = Some(key);
+            *changed_at = None;
+            true
+        }
+        Some(previous) if previous != key => {
+            *seen = Some(key);
+            *changed_at = Some(now);
+            false
+        }
+        Some(_) => match *changed_at {
+            Some(at) if now.saturating_duration_since(at) < LAYOUT_SETTLE => false,
+            Some(_) => {
+                *changed_at = None;
+                true
+            }
+            None => true,
+        },
+    }
 }
 
 impl SerialApp {
@@ -193,6 +239,8 @@ impl SerialApp {
             heights_buf: Vec::new(),
             prefix_buf: Vec::new(),
             payload_cache: None,
+            measure_layout_key: None,
+            layout_changed_at: None,
         };
         app.request_ports();
         app.apply_theme(&cc.egui_ctx);
@@ -788,23 +836,33 @@ impl SerialApp {
         // "算出来的高度"就是"画出来的高度"，变高虚拟滚动不会行压行。
         {
             let hex = self.console.hex_view;
-            let painter = ui.painter().clone();
             let wrap_w = layout.cell_w;
-            let font = layout.font.clone();
-            let (rx_color, tx_color) = column_colors(ui.visuals());
-            // 测量必须用"绘制时的同一个颜色和同一套排版参数"，否则字体缓存里
-            // 同一段文字会存两份 galley（内存翻倍、且每次都要重新排版）。
-            self.console
-                .ensure_heights(wrap_w, hex, MEASURE_BUDGET, |text, dir| {
-                    let color = match dir {
-                        Dir::Rx => rx_color,
-                        Dir::Tx => tx_color,
-                    };
-                    painter
-                        .layout(text.to_owned(), font.clone(), color, wrap_w)
-                        .size()
-                        .y
-                });
+            let should_measure = measure_due(
+                &mut self.measure_layout_key,
+                &mut self.layout_changed_at,
+                (wrap_w.to_bits(), hex),
+                hex,
+                Instant::now(),
+            );
+            // 拖动中只跳过重排，保留已有行高缓存；后头的绘制照常进行。
+            if should_measure {
+                let painter = ui.painter().clone();
+                let font = layout.font.clone();
+                let (rx_color, tx_color) = column_colors(ui.visuals());
+                // 测量必须用"绘制时的同一个颜色和同一套排版参数"，否则字体缓存里
+                // 同一段文字会存两份 galley（内存翻倍、且每次都要重新排版）。
+                self.console
+                    .ensure_heights(wrap_w, hex, MEASURE_BUDGET, |text, dir| {
+                        let color = match dir {
+                            Dir::Rx => rx_color,
+                            Dir::Tx => tx_color,
+                        };
+                        painter
+                            .layout(text.to_owned(), font.clone(), color, wrap_w)
+                            .size()
+                            .y
+                    });
+            }
         }
 
         self.console_header(ui, &layout);
@@ -1432,5 +1490,228 @@ mod tests {
             out.textures_delta.clear();
             assert_eq!(dark, Some(expect_dark), "{:?} 未生效", choice);
         }
+    }
+
+    /// 拖动窗口：宽度连续变化时不应每帧重排，稳定后才补一次。
+    #[test]
+    fn resize_is_debounced_until_width_settles() {
+        let mut seen = None;
+        let mut changed_at = None;
+        let t0 = Instant::now();
+
+        // 首次布局立即测。
+        assert!(measure_due(
+            &mut seen,
+            &mut changed_at,
+            (640, false),
+            false,
+            t0
+        ));
+
+        // 拖动：宽度一变就跳过，并记下时间，不重排。
+        assert!(!measure_due(
+            &mut seen,
+            &mut changed_at,
+            (636, false),
+            false,
+            t0 + Duration::from_millis(10)
+        ));
+        assert!(!measure_due(
+            &mut seen,
+            &mut changed_at,
+            (632, false),
+            false,
+            t0 + Duration::from_millis(30)
+        ));
+        assert!(!measure_due(
+            &mut seen,
+            &mut changed_at,
+            (628, false),
+            false,
+            t0 + Duration::from_millis(60)
+        ));
+
+        // 宽度稳定但还没到等待时间：仍然不测。
+        assert!(!measure_due(
+            &mut seen,
+            &mut changed_at,
+            (628, false),
+            false,
+            t0 + Duration::from_millis(150)
+        ));
+
+        // 稳定超过 LAYOUT_SETTLE：补一次，随后回归正常。
+        let settled = t0 + Duration::from_millis(70) + LAYOUT_SETTLE;
+        assert!(measure_due(
+            &mut seen,
+            &mut changed_at,
+            (628, false),
+            false,
+            settled
+        ));
+        assert!(measure_due(
+            &mut seen,
+            &mut changed_at,
+            (628, false),
+            false,
+            settled + Duration::from_millis(16)
+        ));
+    }
+
+    /// 切 HEX / 文本要当场重排，不能等 debounce。
+    #[test]
+    fn hex_toggle_measures_immediately() {
+        let mut seen = None;
+        let mut changed_at = None;
+        let t0 = Instant::now();
+        assert!(measure_due(
+            &mut seen,
+            &mut changed_at,
+            (640, false),
+            false,
+            t0
+        ));
+        assert!(measure_due(
+            &mut seen,
+            &mut changed_at,
+            (640, true),
+            true,
+            t0 + Duration::from_millis(5)
+        ));
+    }
+
+    /// 拖动窗口 120 帧的对比基线（手动运行）：
+    /// cargo test --release app::tests::perf_resize_remeasure -- --ignored --nocapture
+    #[test]
+    #[ignore = "manual performance baseline"]
+    fn perf_resize_remeasure() {
+        use std::hint::black_box;
+
+        const ROWS: usize = 5000;
+        const FRAMES: u32 = 120;
+        let payloads: Vec<Vec<u8>> = (0..ROWS)
+            .map(|i| format!("T={i:04} RH={:02}% 这是第 {i} 行数据", i % 100).into_bytes())
+            .collect();
+        let build = || {
+            let mut c = Console::default();
+            for bytes in &payloads {
+                c.push_tx_at(bytes, "t");
+            }
+            c
+        };
+        // 假装拖动：每 2 帧宽度变 4px，与 ConsoleLayout 的量化档一致。
+        let width_at = |frame: u32| 640.0 - (frame / 2) as f32 * 4.0;
+
+        let ctx = egui::Context::default();
+        let font = egui::FontId::monospace(13.0);
+        // 用真实 galley 排版作为测量函数：宽度一变，缓存全未命中。
+        let run_ui = |c: &mut Console, debounced: bool| {
+            let mut seen = None;
+            let mut changed_at = None;
+            let t0 = Instant::now();
+            let mut total = Duration::ZERO;
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let painter = ui.painter().clone();
+                let started = Instant::now();
+                for frame in 0..FRAMES {
+                    let width = width_at(frame);
+                    let due = if debounced {
+                        let now = t0 + Duration::from_millis(16 * frame as u64);
+                        measure_due(
+                            &mut seen,
+                            &mut changed_at,
+                            (width.to_bits(), false),
+                            false,
+                            now,
+                        )
+                    } else {
+                        true
+                    };
+                    if due {
+                        c.ensure_heights(width, false, MEASURE_BUDGET, |text, _| {
+                            painter
+                                .layout(text.to_owned(), font.clone(), egui::Color32::WHITE, width)
+                                .size()
+                                .y
+                        });
+                    }
+                    black_box(c.rows.len());
+                }
+                total = started.elapsed();
+            });
+            out.textures_delta.clear();
+            total
+        };
+
+        // 预热字体缓存（宽度预热到拖动起点）。
+        {
+            let mut warm = build();
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let painter = ui.painter().clone();
+                warm.ensure_heights(640.0, false, MEASURE_BUDGET, |text, _| {
+                    painter
+                        .layout(text.to_owned(), font.clone(), egui::Color32::WHITE, 640.0)
+                        .size()
+                        .y
+                });
+            });
+            out.textures_delta.clear();
+        }
+
+        let mut c = build();
+        let old = run_ui(&mut c, false);
+        eprintln!("PERF resize old 120 frames: {old:?}");
+
+        let mut c = build();
+        let new = run_ui(&mut c, true);
+        eprintln!("PERF resize new 120 frames: {new:?}");
+    }
+
+    /// 真实 egui 排版成本：拖动时旧逻辑每帧最多补测 256 行。
+    /// cargo test --release app::tests::perf_real_layout_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "manual performance baseline"]
+    fn perf_real_layout_cost() {
+        use std::hint::black_box;
+
+        let ctx = egui::Context::default();
+        let font = egui::FontId::monospace(13.0);
+        let rows: Vec<String> = (0..MEASURE_BUDGET)
+            .map(|i| {
+                format!(
+                    "T={:02}.{}C RH={:02}% 这是第 {i} 行",
+                    i % 40,
+                    i % 10,
+                    30 + i % 60
+                )
+            })
+            .collect();
+
+        let layout_all = |ctx: &egui::Context, rows: &[String], width: f32| {
+            let mut elapsed = std::time::Duration::ZERO;
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let painter = ui.painter().clone();
+                let started = Instant::now();
+                for text in rows {
+                    let galley =
+                        painter.layout(text.clone(), font.clone(), egui::Color32::WHITE, width);
+                    black_box(galley.size().y);
+                }
+                elapsed = started.elapsed();
+            });
+            out.textures_delta.clear();
+            elapsed
+        };
+
+        // 预热：先在一个宽度上建好字形缓存。
+        let _ = layout_all(&ctx, &rows, 300.0);
+        // 宽度变了 = 每行 galley 缓存全部未命中，正是拖动窗口时发生的事。
+        let elapsed = layout_all(&ctx, &rows, 304.0);
+        eprintln!(
+            "PERF cold layout {} rows: {:?} ({:.1} us/row)",
+            MEASURE_BUDGET,
+            elapsed,
+            elapsed.as_secs_f64() * 1_000_000.0 / MEASURE_BUDGET as f64
+        );
     }
 }
