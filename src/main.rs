@@ -376,10 +376,10 @@ fn selftest(args: &[String]) -> i32 {
                         match ev {
                             LinkEvent::Data(d) => received.extend_from_slice(&d),
                             LinkEvent::ReadError(e) => println!("  读错误: {e}"),
-                            LinkEvent::Sent { len, elapsed } => {
+                            LinkEvent::Sent { len, elapsed, .. } => {
                                 println!("  发送 {len} 字节，耗时 {} ms", elapsed.as_millis());
                             }
-                            LinkEvent::SendFailed(e) => println!("  发送失败: {e}"),
+                            LinkEvent::SendFailed(e, _) => println!("  发送失败: {e}"),
                         }
                     }
                     std::thread::sleep(Duration::from_millis(20));

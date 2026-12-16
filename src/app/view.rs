@@ -1,4 +1,54 @@
 use super::*;
+use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
+pub(super) struct Monitor(pub WeakEntity<Desk>);
+impl Render for Monitor {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let owner = self.0.upgrade().unwrap();
+        owner.read(cx).stream(owner.clone())
+    }
+}
+#[derive(Default)]
+pub(super) struct Formats {
+    entries: std::collections::HashMap<(u64, bool), SharedString>,
+    bytes: usize,
+}
+impl Formats {
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+    fn text(&mut self, event: &console::Row, hex: bool) -> SharedString {
+        let key = (event.seq, hex);
+        if let Some(t) = self.entries.get(&key) {
+            return t.clone();
+        }
+        let bytes = event.rx.as_ref().or(event.tx.as_ref()).unwrap();
+        let mut text = if hex {
+            console::format_hex(bytes)
+        } else {
+            console::format_text(bytes)
+        };
+        if event.truncated {
+            text.insert_str(0, "[已截断] ")
+        }
+        let text: SharedString = text.into();
+        const LIMIT: usize = 2 * 1024 * 1024;
+        if self.bytes + text.len() > LIMIT || self.entries.len() >= 1024 {
+            self.clear()
+        }
+        if text.len() <= LIMIT {
+            self.bytes += text.len();
+            self.entries.insert(key, text.clone());
+        }
+        text
+    }
+}
+fn menu_item(title: &'static str, cmd: Cmd, owner: WeakEntity<Desk>) -> PopupMenuItem {
+    PopupMenuItem::new(title).on_click(move |_, w, cx| {
+        let _ = owner.update(cx, |this, cx| this.action(cmd.clone(), w, cx));
+    })
+}
+
 use Cmd::*;
 fn row() -> Div {
     div().flex().items_center()
@@ -65,6 +115,68 @@ impl Desk {
     fn ink(&self) -> Rgba {
         rgb(if self.dark { 0xf1f1f1 } else { 0x202020 })
     }
+    fn task_group(&self, cx: &Context<Self>) -> impl IntoElement {
+        let path = self.ws.projects[self.ws.project()].cfg.path.clone();
+        let folded = self.ws.tasks_folded;
+        let mut group = col().flex_none().max_h(relative(0.35)).child(
+            row()
+                .flex_none()
+                .child(
+                    button(cx, "fold-tasks", FoldTasks)
+                        .flex_1()
+                        .child(icon(I::Timer))
+                        .child("定时任务")
+                        .child(icon(if folded {
+                            I::ChevronRight
+                        } else {
+                            I::ChevronDown
+                        })),
+                )
+                .child(ctl(cx, I::Plus, NewTask(path))),
+        );
+        if !folded && !self.ws.tasks.is_empty() {
+            let mut items = col().id("tasks").min_h_0().overflow_y_scroll().gap_1();
+            for task in &self.ws.tasks {
+                let id = task.id;
+                let on = self.running(id);
+                let owner = cx.weak_entity();
+                items = items.child(
+                    row()
+                        .flex_none()
+                        .id(format!("task-{id}"))
+                        .rounded(px(8.))
+                        .hover(|d| d.bg(rgba(0x88888820)))
+                        .child(
+                            button(cx, format!("edit-{id}"), EditTask(id, false))
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(47.))
+                                .child(
+                                    col()
+                                        .min_w_0()
+                                        .child(div().truncate().child(task.name.clone()))
+                                        .child(
+                                            muted(format!("{} · {} ms", task.path, task.interval))
+                                                .truncate(),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            button(cx, format!("run-{id}"), ToggleTask(id, !on))
+                                .child(icon(if on { I::Pause } else { I::Play }))
+                                .when(on, |d| d.text_color(rgb(0x20aa70))),
+                        )
+                        .context_menu(move |m, _, _| {
+                            m.item(menu_item("编辑", EditTask(id, false), owner.clone()))
+                                .item(menu_item("复制任务", EditTask(id, true), owner.clone()))
+                                .item(menu_item("删除任务…", RemoveTask(id), owner.clone()))
+                        }),
+                );
+            }
+            group = group.child(items);
+        }
+        group
+    }
     fn sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
         let alpha = if self.ws.material == 2 {
             255
@@ -97,7 +209,9 @@ impl Desk {
             let record = self.ws.port_record(path);
             let open = record.is_some_and(|s| s.live.link.is_open());
             let unread = record.map_or(0, |s| s.live.unread);
-            let description = if open {
+            let description = if record.is_some_and(|s| s.live.busy) {
+                "正在连接…"
+            } else if open {
                 "已连接"
             } else {
                 match detail {
@@ -107,6 +221,8 @@ impl Desk {
                 }
             };
             let description = description.to_owned();
+            let owner = cx.weak_entity();
+            let target = path.to_string();
             tree = tree.child(
                 button(cx, format!("port-{path}"), Choose(path.to_owned()))
                     .w_full()
@@ -126,15 +242,36 @@ impl Desk {
                             )
                             .child(muted(description.clone()).truncate()),
                     )
-                    .when(record.is_some_and(|s| s.live.auto.is_some()), |d| {
-                        d.child(icon(I::Timer))
-                    })
+                    .when(
+                        self.ws
+                            .tasks
+                            .iter()
+                            .any(|t| same_port(&t.path, path) && self.running(t.id)),
+                        |d| d.child(icon(I::Timer)),
+                    )
                     .when(unread > 0, |d| d.child(muted(unread.to_string())))
                     .when(open, |d| {
                         d.child(div().size(px(7.)).rounded_full().bg(rgb(0x24ad78)))
                     })
                     .tooltip(move |w, cx| {
                         gpui_component::tooltip::Tooltip::new(description.clone()).build(w, cx)
+                    })
+                    .context_menu(move |menu, _, _| {
+                        menu.item(menu_item(
+                            if open { "断开串口" } else { "连接串口" },
+                            PortConnect(target.clone(), !open),
+                            owner.clone(),
+                        ))
+                        .item(menu_item(
+                            "串口参数",
+                            PortConfigMenu(target.clone()),
+                            owner.clone(),
+                        ))
+                        .item(menu_item(
+                            "新建定时任务",
+                            NewTask(target.clone()),
+                            owner.clone(),
+                        ))
                     }),
             );
         }
@@ -156,8 +293,17 @@ impl Desk {
                     .child(ctl(cx, I::PanelLeft, Sidebar))
                     .child(title_drag_area()),
             )
+            .child(self.task_group(cx))
+            .child(
+                button(cx, "manual", Menu(Panel::Manual))
+                    .h(px(38.))
+                    .child(icon(I::Plus))
+                    .child("手动输入串口"),
+            )
             .child(
                 row()
+                    .flex_none()
+                    .mt_2()
                     .justify_between()
                     .px_2()
                     .mb_2()
@@ -169,12 +315,6 @@ impl Desk {
                     ),
             )
             .child(tree)
-            .child(
-                button(cx, "manual", Menu(Panel::Manual))
-                    .h(px(38.))
-                    .child(icon(I::Plus))
-                    .child("手动输入串口"),
-            )
             .child(
                 button(cx, "prefs", Menu(Panel::Settings))
                     .h(px(38.))
@@ -210,22 +350,23 @@ impl Desk {
                     .text_color(rgb(if self.dark { 0x91e4ae } else { 0x067539 })),
             )
     }
-    fn stream(&self, cx: &Context<Self>) -> AnyElement {
+    fn stream(&self, entity: Entity<Self>) -> AnyElement {
         let s = &self.ws.sessions[self.ws.index()];
         if self.table.len() == 0 {
             return col()
-                .flex_1()
+                .size_full()
                 .items_center()
                 .justify_center()
                 .gap_2()
-                .child(muted(if s.live.link.is_open() {
+                .child(muted(if s.live.cold.is_some() {
+                    "正在加载历史…"
+                } else if s.live.link.is_open() {
                     "等待接收数据…"
                 } else {
                     "选择串口并连接后，在这里查看收发数据"
                 }))
                 .into_any_element();
         }
-        let entity = cx.entity();
         list(self.list.clone(), move |idx, _, cx| {
             let this = entity.read(cx);
             let s = &this.ws.sessions[this.ws.index()];
@@ -237,27 +378,19 @@ impl Desk {
                 let Some(event) = std::iter::once(a).chain(b).find(|e| e.rx.is_some() == rx) else {
                     return div();
                 };
-                let bytes = event.rx.as_ref().or(event.tx.as_ref()).unwrap();
-                let mut text = if s.options.hex_view {
-                    console::format_hex(bytes)
-                } else {
-                    console::format_text(bytes)
-                };
-                if event.truncated {
-                    text.insert_str(0, "[已截断] ")
-                }
+                let text = this.formats.borrow_mut().text(event, s.options.hex_view);
                 div()
                     .cursor_text()
                     .child(gpui_base::SelectableText::new(
-                        ("serial-data", event.seq),
+                        SharedString::from(format!("serial-{}-{}", s.id, event.seq)),
                         text.clone(),
                     ))
                     .on_mouse_down(MouseButton::Right, move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()))
                     })
             };
             this.columns(
-                s.options.show_time.then(|| a.time.clone()),
+                s.options.show_time.then(|| a.time.to_string()),
                 cell(true),
                 cell(false),
             )
@@ -273,18 +406,19 @@ impl Desk {
             .hover(|d| d.bg(rgba(0x88888812)))
             .into_any_element()
         })
-        .flex_1()
+        .size_full()
         .min_h_0()
         .into_any_element()
     }
     fn composer(&self, cx: &Context<Self>) -> impl IntoElement {
         let s = &self.ws.sessions[self.ws.index()];
         let o = &s.options;
-        let payload = s.payload();
+        let payload = &self.preview;
         let enabled = s.live.link.is_open() && payload.is_ok();
         let hint = match payload {
-            Ok(v) => format!("{} B", v.len()),
-            Err(e) if !s.draft.is_empty() => e,
+            Ok(_) if self.preview_due.is_some() => "校验中…".into(),
+            Ok(v) => format!("{v} B"),
+            Err(e) if !s.draft.is_empty() => e.clone(),
             _ => String::new(),
         };
         let mut send = row()
@@ -343,27 +477,38 @@ impl Desk {
                         Ending,
                         false,
                     ))
-                    .child(button(cx, "timer", Timer).child(icon(I::Timer)).child(
-                        if s.live.auto.is_some() {
-                            format!("停止 {} ms", o.auto_send_ms)
-                        } else {
-                            "定时".into()
-                        },
-                    ))
+                    .child(
+                        button(cx, "timer", Timer)
+                            .child(icon(I::Timer))
+                            .child("定时"),
+                    )
                     .child(div().flex_1().truncate().child(muted(hint)))
                     .child(send),
             )
     }
-    fn dialog(&self, mode: Panel, cx: &Context<Self>) -> impl IntoElement {
-        let i = self.ws.index();
-        let s = &self.ws.sessions[i];
-        let project = &self.ws.projects[self.ws.project()];
+    fn dialog(&self, mode: Panel, w: &Window, cx: &Context<Self>) -> impl IntoElement {
+        let target = if matches!(mode, Panel::Config | Panel::Forget) {
+            self.config_target
+        } else {
+            None
+        };
+        let s = target
+            .and_then(|id| self.ws.sessions.iter().find(|s| s.id == id))
+            .unwrap_or(&self.ws.sessions[self.ws.index()]);
+        let project = self.ws.projects.iter().find(|p| p.id == s.project).unwrap();
         let title = match mode {
             Panel::Manual => "手动输入串口",
             Panel::Config => "串口参数",
             Panel::Settings => "设置",
             Panel::Records => "历史记录",
-            Panel::Timer => "定时发送",
+            Panel::Timer => {
+                if self.edit_task.id == 0 {
+                    "新建定时任务"
+                } else {
+                    "编辑定时任务"
+                }
+            }
+            Panel::RemoveTask => "删除定时任务？",
             Panel::History => "发送历史",
             Panel::Clear => "清空当前收发记录？",
             Panel::Forget => "移除已保存的串口？",
@@ -379,8 +524,15 @@ impl Desk {
                 .gap_2()
                 .child(div().w(px(94.)).flex_none().child(name))
         };
-        let field =
-            |name, n: usize| line(name).child(div().flex_1().child(Input::new(&self.fields[n])));
+        let field = |name, n: usize| {
+            let state = &self.fields[n];
+            let focused = state.read(cx).focus_handle(cx).is_focused(w);
+            let theme = gpui_component::Theme::global(cx);
+            let border = if focused { theme.ring } else { theme.input };
+            // The scroll container clips the outside focus ring. Tint the existing border instead.
+            let input = Input::new(state).focus_bordered(false).border_color(border);
+            line(name).child(div().flex_1().child(input))
+        };
         let choices = |name: &'static str, items: Vec<(String, Cmd, bool)>| {
             let mut group = row().flex_wrap().gap_1().flex_1();
             for (i, (text, cmd, selected)) in items.into_iter().enumerate() {
@@ -445,7 +597,7 @@ impl Desk {
                             .map(|v| (v.label().into(), Flow(v), c.flow == v))
                             .to_vec(),
                     ));
-                if s.live.link.is_open() {
+                if target.is_some() && s.live.link.is_open() {
                     content = content
                         .child(muted("保存的参数在下次连接时生效。"))
                         .child(heading("信号线 · 立即生效"))
@@ -478,7 +630,7 @@ impl Desk {
                                     }),
                                 )),
                         );
-                } else {
+                } else if target.is_some() {
                     content = content.child(row().child(
                         label(cx, "移除此串口记录…", Menu(Panel::Forget)).text_color(rgb(0xe06560)),
                     ));
@@ -524,6 +676,7 @@ impl Desk {
                             .map(|v| (v.label().into(), SendKey(v), v == self.ws.defaults.send_key))
                             .to_vec(),
                     ))
+                    .child(choices("发送后",vec![("清空输入框".into(),KeepInput(false),!self.ws.keep_input),("保留输入内容".into(),KeepInput(true),self.ws.keep_input)]))
                     .child(muted(
                         "Ctrl+O  连接或断开      Ctrl+P  暂停或继续      Ctrl+L  清空记录",
                     ))
@@ -546,7 +699,7 @@ impl Desk {
             }
             Panel::Records => {
                 for item in self.ws.for_port(&project.cfg.path) {
-                    let title = format!("{}  ·  {} 条", item.title, item.live.console.rows.len());
+                    let title = format!("{}  ·  {} 条", item.title, item.live.cold.unwrap_or(item.live.console.rows.len()));
                     content = content.child(
                         button(cx, format!("record-{}", item.id), Select(item.id))
                             .child(title)
@@ -557,7 +710,7 @@ impl Desk {
             }
             Panel::Forget => {
                 content = content.child(format!(
-                    "将删除 {} 的这组参数、草稿及关联的历史记录。此操作无法撤销。",
+                    "将删除 {} 的这组参数、草稿及历史记录。移除该端口的最后一组记录时也会删除关联定时任务。此操作无法撤销。",
                     project.cfg.path
                 ))
             }
@@ -572,10 +725,15 @@ impl Desk {
                     )
                 }
             }
+            Panel::RemoveTask=>{content=content.child(format!("将停止并删除「{}」。",self.ws.tasks.iter().find(|t|t.id==self.edit_task.id).map(|t|t.name.as_str()).unwrap_or("")))}
             Panel::Timer => {
-                content = content
-                    .child(field("间隔 (ms)", 4))
-                    .child(muted("切换串口后，当前端口仍将继续定时发送。"))
+                let task=&self.edit_task;
+                content=content.child(field("任务名称",0)).child(field("目标串口",3))
+                    .child(field("间隔 (ms)",4))
+                    .child(choices("发送格式",vec![("文本".into(),TaskHex(false),!task.hex),("HEX".into(),TaskHex(true),task.hex)]))
+                    .child(choices("末尾字符",LineEnding::ALL.map(|e|(e.label().into(),TaskEnding(e),e==task.ending)).to_vec()))
+                    .child(row().justify_between().child("发送内容").child(label(cx,"从发送框复制",TaskCopy)))
+                    .child(Textarea::new(&self.task_body));
             }
             _ => content = content.child("记录将从本机删除，此操作无法撤销。"),
         }
@@ -619,11 +777,16 @@ impl Desk {
                                 .justify_end()
                                 .gap_2()
                                 .child(label(cx, "取消", Dismiss))
+                                .when(
+                                    mode == Panel::Timer && !self.running(self.edit_task.id),
+                                    |d| d.child(label(cx, "保存并启动", SaveStart)),
+                                )
                                 .child(
                                     label(
                                         cx,
                                         match mode {
-                                            Panel::Timer => "开始发送",
+                                            Panel::Timer => "保存",
+                                            Panel::RemoveTask => "删除",
                                             Panel::Config => "保存参数",
                                             Panel::Manual => "选择",
                                             Panel::Forget => "移除",
@@ -730,7 +893,13 @@ impl Render for Desk {
                     .bg(self.ink())
                     .text_color(self.bg())
                     .child(icon(I::Plug))
-                    .child(if open { "断开" } else { "连接" }),
+                    .child(if rt.busy {
+                        "连接中…"
+                    } else if open {
+                        "断开"
+                    } else {
+                        "连接"
+                    }),
             );
         if cfg!(windows) {
             head = head
@@ -825,7 +994,11 @@ impl Render for Desk {
                 .border_b_1()
                 .border_color(rgba(0x88888840)),
             )
-            .child(self.stream(cx))
+            .child(
+                self.monitor
+                    .clone()
+                    .cached(StyleRefinement::default().flex_1().w_full().min_h_0()),
+            )
             .when(
                 !self.list.is_following_tail() && self.table.len() > 0,
                 |d| {
@@ -904,6 +1077,6 @@ impl Render for Desk {
                         ),
                 )
             })
-            .when_some(self.panel, |d, mode| d.child(self.dialog(mode, cx)))
+            .when_some(self.panel, |d, mode| d.child(self.dialog(mode, w, cx)))
     }
 }

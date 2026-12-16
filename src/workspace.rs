@@ -1,3 +1,4 @@
+use crate::console::LineEnding;
 use crate::{
     console::{Console, Row},
     serial::{LinkEvent, PortConfig, SerialLink},
@@ -5,11 +6,7 @@ use crate::{
 };
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::VecDeque,
-    sync::mpsc,
-    time::{Duration, Instant},
-};
+use std::{collections::VecDeque, sync::mpsc, time::Instant};
 
 #[derive(Serialize, Deserialize)]
 pub struct Project {
@@ -23,10 +20,20 @@ pub struct Runtime {
     pub console: Console,
     pub link: SerialLink,
     pub opened: Option<PortConfig>,
-    pub pending: VecDeque<Vec<u8>>,
+    pub pending: VecDeque<(usize, Option<u64>)>,
+    pub revision: u64,
+    pub clear: Option<u64>,
+    pub busy: bool,
+    pub cold: Option<usize>,
+    pub loading: bool,
+    pub load_failed: bool,
+    pub visited: Option<Instant>,
+    pub committed: Option<(u64, usize)>,
+    pub cursor: usize,
+    pub events: Vec<LinkEvent>,
     pub unread: usize,
     pub status: String,
-    pub auto: Option<Instant>,
+
     pub modem: Option<(bool, bool)>,
     pub frozen: Option<VecDeque<Row>>,
     pub saved: u64,
@@ -43,31 +50,62 @@ pub struct Session {
     #[serde(skip)]
     pub live: Runtime,
 }
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
+pub struct TimerTask {
+    pub id: u64,
+    pub name: String,
+    pub path: String,
+    pub text: String,
+    pub hex: bool,
+    pub ending: LineEnding,
+    pub interval: u64,
+}
+pub fn payload(text: &str, hex: bool, ending: LineEnding) -> Result<Vec<u8>, String> {
+    let mut data = if hex {
+        crate::console::parse_hex(text)?
+    } else {
+        text.as_bytes().to_vec()
+    };
+    data.extend_from_slice(ending.bytes());
+    if data.is_empty() {
+        return Err("发送内容为空".into());
+    }
+    Ok(data)
+}
+impl TimerTask {
+    pub fn data(&self) -> Result<Vec<u8>, String> {
+        if !(10..=3600000).contains(&self.interval) {
+            return Err("间隔应为 10 至 3600000 ms".into());
+        }
+        payload(&self.text, self.hex, self.ending)
+    }
+}
 impl Session {
     pub fn payload(&self) -> Result<Vec<u8>, String> {
-        let mut data = if self.options.send_hex {
-            crate::console::parse_hex(&self.draft)?
-        } else {
-            self.draft.as_bytes().to_vec()
-        };
-        data.extend_from_slice(self.options.line_ending.bytes());
-        if data.is_empty() {
-            return Err("发送内容为空".into());
-        }
-        Ok(data)
+        payload(&self.draft, self.options.send_hex, self.options.line_ending)
     }
-    pub fn send(&mut self) -> Result<(), String> {
+    pub fn send(&mut self, keep: bool) -> Result<(), String> {
         let data = self.payload()?;
+        let queued: usize = self.live.pending.iter().map(|p| p.0).sum();
+        if queued > 0 && queued.saturating_add(data.len()) > 4 * 1024 * 1024 {
+            return Err("发送队列字节已满".into());
+        }
         self.live.link.send(&data)?;
-        self.live.pending.push_back(data);
+        self.live
+            .pending
+            .push_back((data.len(), (!keep).then_some(self.live.revision)));
         if self.options.history.first() != Some(&self.draft) {
             self.options.push_history(&self.draft)
         }
         Ok(())
     }
     pub fn close(&mut self) {
-        self.live.link.close();
-        self.live.auto = None;
+        let mut link = std::mem::take(&mut self.live.link);
+        if link.is_open() {
+            link.request_stop();
+            std::thread::spawn(move || link.close());
+        }
         self.live.opened = None;
         self.live.modem = None;
         self.live.pending.clear();
@@ -75,31 +113,28 @@ impl Session {
     }
     pub fn tick(&mut self, visible: bool) -> bool {
         let mut changed = false;
-        if self.live.auto.is_some_and(|due| Instant::now() >= due) {
-            self.live.auto = Some(
-                Instant::now()
-                    + Duration::from_millis(self.options.auto_send_ms.clamp(10, 3600000)),
-            );
-            if let Err(e) = self.send() {
-                self.live.status = e;
-                self.live.auto = None;
-                changed = true
-            }
-        }
         let before = self.live.console.seq;
-        for ev in self.live.link.poll(256) {
+        let mut events = std::mem::take(&mut self.live.events);
+        self.live.link.poll_into(32, &mut events);
+        for ev in events.drain(..) {
             changed = true;
             match ev {
                 LinkEvent::Data(d) => self.live.console.push_rx(&d),
-                LinkEvent::Sent { .. } => {
-                    if let Some(data) = self.live.pending.pop_front() {
-                        self.live.console.push_tx(&data)
+                LinkEvent::Sent { bytes, task, .. } => {
+                    if task.is_none()
+                        && let Some((_, Some(rev))) = self.live.pending.pop_front()
+                        && rev == self.live.revision
+                    {
+                        self.draft.clear();
+                        self.live.clear = Some(rev);
                     }
+                    self.live.console.push_sent(bytes);
                 }
-                LinkEvent::SendFailed(e) => {
-                    self.live.pending.pop_front();
+                LinkEvent::SendFailed(e, task) => {
+                    if task.is_none() {
+                        self.live.pending.pop_front();
+                    }
                     self.live.status = e;
-                    self.live.auto = None
                 }
                 LinkEvent::ReadError(e) => {
                     self.close();
@@ -108,6 +143,7 @@ impl Session {
                 }
             }
         }
+        self.live.events = events;
         if !visible || self.live.frozen.is_some() {
             self.live.unread += (self.live.console.seq - before) as usize;
         }
@@ -116,6 +152,12 @@ impl Session {
 }
 #[derive(Serialize, Deserialize)]
 pub struct Workspace {
+    #[serde(default)]
+    pub tasks: Vec<TimerTask>,
+    #[serde(default)]
+    pub tasks_folded: bool,
+    #[serde(default)]
+    pub keep_input: bool,
     pub projects: Vec<Project>,
     pub sessions: Vec<Session>,
     pub selected: u64,
@@ -151,8 +193,30 @@ impl Workspace {
         })
     }
     pub fn port_record(&self, path: &str) -> Option<&Session> {
-        self.for_port(path)
-            .max_by_key(|s| (s.live.link.is_open(), s.id == self.selected, s.id))
+        self.for_port(path).max_by_key(|s| {
+            (
+                s.live.link.is_open(),
+                s.live.busy,
+                s.id == self.selected,
+                s.id,
+            )
+        })
+    }
+    pub fn ensure_port(&mut self, path: &str) -> u64 {
+        if let Some(s) = self.port_record(path) {
+            return s.id;
+        }
+        let selected = self.selected;
+        self.add_project(
+            path.into(),
+            PortConfig {
+                path: path.into(),
+                ..self.defaults.cfg.clone()
+            },
+        );
+        let id = self.selected;
+        self.selected = selected;
+        id
     }
     pub fn choose_port(&mut self, path: &str) -> u64 {
         if let Some(s) = self.port_record(path) {
@@ -176,6 +240,9 @@ impl Workspace {
 
     pub fn new(defaults: Settings) -> Self {
         let mut state = Self {
+            tasks: vec![],
+            tasks_folded: false,
+            keep_input: false,
             projects: vec![],
             sessions: vec![],
             selected: 0,
@@ -242,14 +309,26 @@ impl Workspace {
     pub fn delete(&mut self, project: bool) -> Result<(), String> {
         let pid = self.projects[self.project()].id;
         if self.sessions.iter().any(|s| {
-            s.live.link.is_open() && (s.id == self.selected || project && s.project == pid)
+            (s.live.link.is_open() || s.live.busy)
+                && (s.id == self.selected || project && s.project == pid)
         }) {
             return Err("请先断开串口".into());
         }
         self.sessions
             .retain(|s| s.id != self.selected && (!project || s.project != pid));
         if project {
+            let path = self
+                .projects
+                .iter()
+                .find(|p| p.id == pid)
+                .unwrap()
+                .cfg
+                .path
+                .clone();
             self.projects.retain(|p| p.id != pid);
+            if self.port_record(&path).is_none() {
+                self.tasks.retain(|t| !same_port(&t.path, &path));
+            }
         }
         if self.projects.is_empty() {
             self.add_project("未选择串口".into(), PortConfig::default())
@@ -263,14 +342,17 @@ impl Workspace {
 }
 type Error = Box<dyn std::error::Error + Send + Sync>;
 struct Batch {
-    meta: String,
+    saved: Vec<(u64, u64, usize)>,
+    meta: Option<String>,
     logs: Vec<(u64, u64, Vec<Row>)>,
 }
 impl Batch {
     fn write(self, conn: &mut Connection) -> Result<(), Error> {
         let tx = conn.transaction()?;
-        tx.execute("INSERT OR REPLACE INTO workspace VALUES(1,?1)", [self.meta])?;
-        tx.execute("DELETE FROM messages WHERE session NOT IN (SELECT json_extract(value,'$.id') FROM workspace,json_each(workspace.data,'$.sessions'))",[])?;
+        if let Some(meta) = self.meta {
+            tx.execute("INSERT OR REPLACE INTO workspace VALUES(1,?1)", [meta])?;
+            tx.execute("DELETE FROM messages WHERE session NOT IN (SELECT json_extract(value,'$.id') FROM workspace,json_each(workspace.data,'$.sessions'))",[])?;
+        }
         for (id, first, rows) in self.logs {
             tx.execute(
                 "DELETE FROM messages WHERE session=?1 AND seq<?2",
@@ -282,9 +364,9 @@ impl Batch {
                 insert.execute(params![
                     id as i64,
                     r.seq as i64,
-                    r.time,
+                    r.time.as_ref(),
                     r.rx.is_some(),
-                    r.rx.or(r.tx),
+                    r.rx.or(r.tx).as_deref(),
                     r.truncated
                 ])?;
             }
@@ -293,8 +375,42 @@ impl Batch {
         Ok(())
     }
 }
+enum Request {
+    Save(Batch),
+    Load(u64),
+}
+enum Reply {
+    Saved(Vec<(u64, u64, usize)>),
+    Loaded(u64, Result<Console, String>),
+}
+fn load_rows(db: &Connection, id: u64) -> Result<Console, rusqlite::Error> {
+    let mut c = Console::default();
+    let mut q = db
+        .prepare("SELECT seq,time,rx,bytes,truncated FROM messages WHERE session=? ORDER BY seq")?;
+    let mut it = q.query([id as i64])?;
+    while let Some(r) = it.next()? {
+        let bytes = r.get_ref(3)?.as_blob()?;
+        let (rx, tx) = if r.get(2)? {
+            c.rx_bytes += bytes.len() as u64;
+            (Some(bytes.into()), None)
+        } else {
+            c.tx_bytes += bytes.len() as u64;
+            (None, Some(bytes.into()))
+        };
+        c.restore(Row {
+            seq: r.get::<_, i64>(0)? as u64,
+            time: c.timestamp(r.get_ref(1)?.as_str()?),
+            rx,
+            tx,
+            truncated: r.get(4)?,
+        });
+    }
+    Ok(c)
+}
 pub struct Store {
-    tx: Option<mpsc::SyncSender<Batch>>,
+    pub loaded: async_channel::Receiver<()>,
+    replies: mpsc::Receiver<Reply>,
+    tx: Option<mpsc::SyncSender<Request>>,
     errors: mpsc::Receiver<String>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -309,7 +425,7 @@ impl Store {
     }
     fn load(mut db: Connection, settings: Settings) -> Result<(Workspace, Self), Error> {
         use rusqlite::OptionalExtension;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS workspace(id INTEGER PRIMARY KEY,data TEXT);
+        db.execute_batch("PRAGMA cache_size=-512; CREATE TABLE IF NOT EXISTS workspace(id INTEGER PRIMARY KEY,data TEXT);
  CREATE TABLE IF NOT EXISTS messages(session INTEGER,seq INTEGER,time TEXT,rx INTEGER,bytes BLOB,truncated INTEGER,PRIMARY KEY(session,seq));")?;
         let meta: Option<String> = db
             .query_row("SELECT data FROM workspace WHERE id=1", [], |r| r.get(0))
@@ -318,55 +434,125 @@ impl Store {
             Some(text) => serde_json::from_str(&text)?,
             None => Workspace::new(settings),
         };
-        for s in &mut state.sessions {
-            let mut q = db.prepare(
-                "SELECT seq,time,rx,bytes,truncated FROM messages WHERE session=? ORDER BY seq",
-            )?;
-            let mut it = q.query([s.id as i64])?;
-            let c = &mut s.live.console;
-            c.split_lines = s.options.split_lines;
-            while let Some(r) = it.next()? {
-                let bytes: Vec<u8> = r.get(3)?;
-                let (rx, tx) = if r.get(2)? {
-                    c.rx_bytes += bytes.len() as u64;
-                    (Some(bytes), None)
-                } else {
-                    c.tx_bytes += bytes.len() as u64;
-                    (None, Some(bytes))
-                };
-                c.restore(Row {
-                    seq: r.get::<_, i64>(0)? as u64,
-                    time: r.get(1)?,
-                    rx,
-                    tx,
-                    truncated: r.get(4)?,
-                });
+        let mut counts = std::collections::HashMap::new();
+        {
+            let mut q = db.prepare("SELECT session,count(*) FROM messages GROUP BY session")?;
+            let mut rows = q.query([])?;
+            while let Some(row) = rows.next()? {
+                counts.insert(row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as usize);
             }
-            s.live.saved = c.seq;
-            s.live.last = (c.rx_bytes, c.tx_bytes);
         }
-        let (tx, rx) = mpsc::sync_channel::<Batch>(1);
+        for s in &mut state.sessions {
+            let rt = &mut s.live;
+            if s.id == state.selected {
+                rt.console = load_rows(&db, s.id)?;
+                rt.saved = rt.console.seq;
+                rt.last = (rt.console.rx_bytes, rt.console.tx_bytes);
+                rt.committed = Some((rt.saved, rt.console.rows.len()));
+            } else {
+                rt.cold = counts.get(&s.id).copied();
+            }
+            rt.console.split_lines = s.options.split_lines;
+        }
+        let (tx, rx) = mpsc::sync_channel::<Request>(1);
+        let (done, replies) = mpsc::channel();
+        let (wake, loaded) = async_channel::bounded(1);
         let (err, errors) = mpsc::channel();
         let thread = std::thread::spawn(move || {
-            while let Ok(batch) = rx.recv() {
-                if let Err(e) = batch.write(&mut db) {
-                    let _ = err.send(e.to_string());
+            while let Ok(req) = rx.recv() {
+                match req {
+                    Request::Save(mut batch) => {
+                        let saved = std::mem::take(&mut batch.saved);
+                        match batch.write(&mut db) {
+                            Ok(()) => {
+                                let _ = done.send(Reply::Saved(saved));
+                            }
+                            Err(e) => {
+                                let _ = err.send(e.to_string());
+                            }
+                        }
+                    }
+                    Request::Load(id) => {
+                        let _ = done.send(Reply::Loaded(
+                            id,
+                            load_rows(&db, id).map_err(|e| e.to_string()),
+                        ));
+                        let _ = wake.try_send(());
+                    }
                 }
             }
         });
         Ok((
             state,
             Self {
+                loaded,
+                replies,
                 tx: Some(tx),
                 errors,
                 thread: Some(thread),
             },
         ))
     }
+    pub fn request_rows(&self, s: &mut Session) {
+        if s.live.cold.is_some() && !s.live.loading {
+            s.live.loading = self
+                .tx
+                .as_ref()
+                .unwrap()
+                .try_send(Request::Load(s.id))
+                .is_ok();
+        }
+    }
+    pub fn receive(&self, ws: &mut Workspace) -> bool {
+        let mut changed = false;
+        while let Ok(reply) = self.replies.try_recv() {
+            match reply {
+                Reply::Saved(items) => {
+                    for (id, seq, count) in items {
+                        if let Some(s) = ws.sessions.iter_mut().find(|s| s.id == id) {
+                            s.live.committed = Some((seq, count));
+                        }
+                    }
+                }
+                Reply::Loaded(id, result) => {
+                    let Some(s) = ws.sessions.iter_mut().find(|s| s.id == id) else {
+                        continue;
+                    };
+                    let rt = &mut s.live;
+                    rt.loading = false;
+                    match result {
+                        Ok(mut c) => {
+                            c.split_lines = s.options.split_lines;
+                            if rt.saved > 0 {
+                                c.seq = c.seq.max(rt.saved);
+                                c.rx_bytes = rt.console.rx_bytes;
+                                c.tx_bytes = rt.console.tx_bytes;
+                            }
+                            rt.last = (c.rx_bytes, c.tx_bytes);
+                            rt.saved = c.seq;
+                            rt.committed = Some((c.seq, c.rows.len()));
+                            rt.console = c;
+                            rt.cold = None;
+                        }
+                        Err(e) => {
+                            rt.load_failed = true;
+                            rt.status = format!("历史读取失败：{e}");
+                            s.close();
+                        }
+                    }
+                    changed |= ws.selected == id;
+                }
+            }
+        }
+        changed
+    }
     pub fn failed(&self) -> Option<String> {
         self.errors.try_recv().ok()
     }
     pub fn save(&self, state: &mut Workspace, exit: bool) -> Result<(), String> {
+        self.persist(state, exit, true)
+    }
+    pub fn persist(&self, state: &mut Workspace, exit: bool, metadata: bool) -> Result<(), String> {
         if let Ok(e) = self.errors.try_recv() {
             for s in &mut state.sessions {
                 s.live.saved = 0
@@ -375,10 +561,19 @@ impl Store {
                 return Err(e);
             }
         }
-        let meta = serde_json::to_string(state).map_err(|e| e.to_string())?;
+        let meta = metadata
+            .then(|| serde_json::to_string(state))
+            .transpose()
+            .map_err(|e| e.to_string())?;
         let logs = state
             .sessions
             .iter()
+            .filter(|s| {
+                s.live.cold.is_none()
+                    && (exit
+                        || s.live.committed
+                            != Some((s.live.console.seq, s.live.console.rows.len())))
+            })
             .map(|s| {
                 let c = &s.live.console;
                 let first = c.rows.front().map_or(c.seq + 1, |r| r.seq);
@@ -394,15 +589,29 @@ impl Store {
                 )
             })
             .collect();
-        let batch = Batch { meta, logs };
+        let saved = state
+            .sessions
+            .iter()
+            .filter(|s| {
+                s.live.cold.is_none()
+                    && (exit
+                        || s.live.committed
+                            != Some((s.live.console.seq, s.live.console.rows.len())))
+            })
+            .map(|s| (s.id, s.live.console.seq, s.live.console.rows.len()))
+            .collect();
+        let batch = Batch { meta, logs, saved };
         let tx = self.tx.as_ref().unwrap();
         if exit {
-            tx.send(batch).map_err(|e| e.to_string())?
+            tx.send(Request::Save(batch)).map_err(|e| e.to_string())?
         } else {
-            tx.try_send(batch).map_err(|e| e.to_string())?
+            tx.try_send(Request::Save(batch))
+                .map_err(|e| e.to_string())?
         }
         for s in &mut state.sessions {
-            s.live.saved = s.live.console.seq
+            if s.live.cold.is_none() {
+                s.live.saved = s.live.console.seq;
+            }
         }
         Ok(())
     }
@@ -470,6 +679,45 @@ mod tests {
         assert!(s.live.pending.is_empty());
     }
     #[test]
+    fn traffic_only_saves_preserve_metadata_and_cold_history() {
+        let file = std::env::temp_dir().join(format!(
+            "serial-cold-{}.db",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let open = || Store::load(Connection::open(&file).unwrap(), Settings::default()).unwrap();
+        let (mut ws, store) = open();
+        ws.sessions[0].draft = "saved".into();
+        ws.sessions[0].live.console.push_tx_at(b"background", "1");
+        ws.add_project("other".into(), PortConfig::default());
+        store.save(&mut ws, true).unwrap();
+        drop(store);
+        let (mut ws, store) = open();
+        assert_eq!(ws.sessions[1].live.cold, Some(1));
+        assert!(ws.sessions[1].live.console.rows.is_empty());
+        ws.sessions[1].draft = "unsaved".into();
+        ws.sessions[0].live.console.push_rx_at(b"new\n", "2");
+        store.persist(&mut ws, false, false).unwrap();
+        drop(store);
+        let (mut ws, store) = open();
+        assert_eq!(ws.sessions[1].draft, "saved");
+        assert_eq!(
+            ws.sessions[0].live.console.rows[0].rx.as_deref(),
+            Some(b"new".as_slice())
+        );
+        ws.selected = ws.sessions[1].id;
+        store.request_rows(&mut ws.sessions[1]);
+        assert!(ws.sessions[1].live.loading);
+        store.loaded.recv_blocking().unwrap();
+        assert!(store.receive(&mut ws));
+        assert_eq!(
+            ws.sessions[1].live.console.rows[0].tx.as_deref(),
+            Some(b"background".as_slice())
+        );
+        drop(store);
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
     fn database_roundtrip_eviction_clear_and_delete() {
         let file = std::env::temp_dir().join(format!(
             "serial-test-{}-{}.db",
@@ -480,7 +728,7 @@ mod tests {
         let (mut ws, store) = open();
         let s = &mut ws.sessions[0];
         s.draft = "中文".into();
-        s.live.auto = Some(Instant::now());
+
         s.live.console.push_tx_at(&[0xff, 0], "t");
         s.live.console.push_rx_at(b"OK\n", "t");
         store.save(&mut ws, false).unwrap();
@@ -488,7 +736,7 @@ mod tests {
         let (mut ws, store) = open();
         let s = &mut ws.sessions[0];
         assert_eq!(s.draft, "中文");
-        assert!(s.live.auto.is_none());
+        assert!(s.live.pending.is_empty());
         assert_eq!(s.live.console.rows[0].tx.as_deref(), Some(&[255, 0][..]));
         assert_eq!(s.live.console.rows[1].rx.as_deref(), Some(&b"OK"[..]));
         s.live.console.max_rows = 1;

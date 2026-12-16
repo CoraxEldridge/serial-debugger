@@ -5802,18 +5802,22 @@ dependencies = [
 
 [[package]]
 name = "serial-debugger"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
+ "async-channel",
  "chrono",
  "gpui-base",
  "gpui-component",
  "gpui-kit-assets",
  "gpui-pre",
  "gpui-pre-platform",
+ "raw-window-handle",
+ "ropey",
  "rusqlite",
  "serde",
  "serde_json",
  "serialport",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -8,10 +8,11 @@
 //!   在 UI 线程上做这件事就是肉眼可见的卡顿。
 //! - 两者的事件共用一条 `mpsc` 回传，UI 每帧 `poll` 一次。
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -284,14 +285,26 @@ pub enum LinkEvent {
     /// 读取中断（通常是设备被拔掉）。
     ReadError(String),
     /// 一条发送完成。
-    Sent { len: usize, elapsed: Duration },
+    Sent {
+        len: usize,
+        elapsed: Duration,
+        bytes: Arc<[u8]>,
+        task: Option<u64>,
+    },
     /// 一条发送失败。
-    SendFailed(String),
+    SendFailed(String, Option<u64>),
 }
 
 /// 一条待发送任务。
+struct Schedule {
+    bytes: Arc<[u8]>,
+    period: Duration,
+    due: Instant,
+}
+type Schedules = Arc<Mutex<BTreeMap<u64, Schedule>>>;
+
 struct TxJob {
-    bytes: Vec<u8>,
+    bytes: Arc<[u8]>,
     /// 同步发送（自检用）拿结果的地方；异步发送为 `None`。
     ack: Option<SyncSender<Result<(), String>>>,
 }
@@ -304,6 +317,7 @@ pub struct SerialLink {
     reader: Option<JoinHandle<()>>,
     /// 发送队列（有界）。
     jobs: Option<SyncSender<TxJob>>,
+    schedules: Schedules,
     writer: Option<JoinHandle<()>>,
     events: Option<Receiver<LinkEvent>>,
     /// 当前（或最后一次）打开的端口名。
@@ -320,6 +334,7 @@ impl Default for SerialLink {
             stop: Arc::new(AtomicBool::new(false)),
             reader: None,
             jobs: None,
+            schedules: Default::default(),
             writer: None,
             events: None,
             path: String::new(),
@@ -391,11 +406,13 @@ impl SerialLink {
             .map_err(|e| format!("启动读线程失败：{e}"))?;
 
         let baud = cfg.baud;
+        self.schedules = Default::default();
+        let timers = self.schedules.clone();
         let writer = std::thread::Builder::new()
             .name("serial-writer".to_owned())
             .spawn({
                 let stop = Arc::clone(&stop);
-                move || write_loop(writer_port, job_rx, event_tx, stop, baud)
+                move || write_loop(writer_port, job_rx, event_tx, stop, baud, timers)
             })
             .map_err(|e| format!("启动写线程失败：{e}"))?;
 
@@ -416,8 +433,12 @@ impl SerialLink {
         Ok(())
     }
 
-    pub fn close(&mut self) {
+    pub fn request_stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+    pub fn close(&mut self) {
+        self.request_stop();
+        self.schedules.lock().unwrap().clear();
         // 丢掉自己的句柄，读线程会在下一个超时周期退出。
         self.port = None;
         // 关掉发送队列：写线程收完当前任务后退出。
@@ -438,6 +459,36 @@ impl SerialLink {
         self.opened_at = None;
     }
 
+    pub fn schedule(&self, id: u64, payload: Option<(Vec<u8>, u64)>) -> Result<(), String> {
+        let jobs = self.jobs.as_ref().ok_or("请先连接目标串口")?;
+        let mut timers = self.schedules.lock().unwrap();
+        if let Some((bytes, ms)) = payload {
+            let period = Duration::from_millis(ms.clamp(10, 3600000));
+            timers.insert(
+                id,
+                Schedule {
+                    bytes: bytes.into(),
+                    period,
+                    due: Instant::now() + period,
+                },
+            );
+        } else {
+            timers.remove(&id);
+        }
+        drop(timers);
+        // An empty job wakes recv_timeout. A full queue already wakes the worker.
+        if let Err(mpsc::TrySendError::Disconnected(_)) = jobs.try_send(TxJob {
+            bytes: Arc::from([]),
+            ack: None,
+        }) {
+            self.schedules.lock().unwrap().remove(&id);
+            return Err("串口已关闭".into());
+        }
+        Ok(())
+    }
+    pub fn running(&self, id: u64) -> bool {
+        self.schedules.lock().unwrap().contains_key(&id)
+    }
     /// 把数据交给写线程，立即返回（界面永不被写操作阻塞）。
     pub fn send(&mut self, data: &[u8]) -> Result<(), String> {
         self.enqueue(data, None)
@@ -460,7 +511,7 @@ impl SerialLink {
     ) -> Result<(), String> {
         let jobs = self.jobs.as_ref().ok_or_else(|| "串口未打开".to_owned())?;
         let job = TxJob {
-            bytes: data.to_vec(),
+            bytes: data.into(),
             ack,
         };
         match jobs.try_send(job) {
@@ -605,32 +656,79 @@ fn write_loop(
     events: SyncSender<LinkEvent>,
     stop: Arc<AtomicBool>,
     baud: u32,
+    timers: Schedules,
 ) {
-    while let Ok(job) = jobs.recv() {
-        let TxJob { bytes, ack } = job;
-        let started = Instant::now();
-        if stop.load(Ordering::Relaxed) {
-            if let Some(ack) = ack {
-                let _ = ack.try_send(Err("串口已关闭".to_owned()));
+    let mut last_timed = false;
+    while !stop.load(Ordering::Relaxed) {
+        // Give a queued manual send a turn even under timer overload.
+        let manual = if last_timed {
+            jobs.try_recv().ok()
+        } else {
+            None
+        };
+        let mut task = None;
+        let job = if let Some(job) = manual {
+            job
+        } else {
+            let mut map = timers.lock().unwrap();
+            let next = map.iter_mut().min_by_key(|(_, t)| t.due);
+            let wait = next
+                .as_ref()
+                .map(|(_, t)| t.due.saturating_duration_since(Instant::now()));
+            if let Some((&id, t)) = next.filter(|(_, t)| t.due <= Instant::now()) {
+                t.due = Instant::now() + t.period;
+                task = Some(id);
+                TxJob {
+                    bytes: t.bytes.clone(),
+                    ack: None,
+                }
+            } else {
+                drop(map);
+                match jobs.recv_timeout(wait.unwrap_or(Duration::from_secs(3600))) {
+                    Ok(job) => job,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(_) => break,
+                }
             }
+        };
+        let TxJob { bytes, ack } = job;
+        if bytes.is_empty() && ack.is_none() {
+            continue;
+        }
+        last_timed = task.is_some();
+        if stop.load(Ordering::Relaxed) {
             break;
         }
-        let deadline = started + tx_budget(baud, bytes.len());
-        let result = write_all_until(|chunk| port.write(chunk), &bytes, deadline);
-        // A synchronous client waits for the ack before polling the bounded event queue.
+        let started = Instant::now();
+        let result = write_all_until(
+            |chunk| port.write(chunk),
+            &bytes,
+            started + tx_budget(baud, bytes.len()),
+        );
         if let Some(ack) = ack {
             let _ = ack.try_send(result.clone());
         }
-        match &result {
-            Ok(()) => {
-                let _ = events.send(LinkEvent::Sent {
-                    len: bytes.len(),
-                    elapsed: started.elapsed(),
-                });
+        if let Some(id) = task {
+            let mut map = timers.lock().unwrap();
+            if let Some(t) = map.get_mut(&id).filter(|t| Arc::ptr_eq(&t.bytes, &bytes)) {
+                if result.is_err() {
+                    map.remove(&id);
+                } else if t.due <= Instant::now() {
+                    t.due = Instant::now() + t.period;
+                }
             }
-            Err(e) => {
-                let _ = events.send(LinkEvent::SendFailed(e.clone()));
-            }
+        }
+        let event = match result {
+            Ok(()) => LinkEvent::Sent {
+                len: bytes.len(),
+                elapsed: started.elapsed(),
+                bytes,
+                task,
+            },
+            Err(e) => LinkEvent::SendFailed(e, task),
+        };
+        if events.send(event).is_err() {
+            break;
         }
     }
 }

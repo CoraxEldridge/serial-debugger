@@ -6,24 +6,26 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+use std::sync::Arc;
+#[derive(Debug, Clone)]
 pub struct Row {
     pub seq: u64,
-    pub time: String,
-    pub rx: Option<Vec<u8>>,
-    pub tx: Option<Vec<u8>>,
+    pub time: Arc<str>,
+    pub rx: Option<Arc<[u8]>>,
+    pub tx: Option<Arc<[u8]>>,
     pub truncated: bool,
 }
 impl Row {
     pub fn bytes(&self) -> usize {
-        self.rx.as_ref().or(self.tx.as_ref()).map_or(0, Vec::len)
+        self.rx.as_ref().or(self.tx.as_ref()).map_or(0, |b| b.len())
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum LineEnding {
     None,
     Cr,
     Lf,
+    #[default]
     CrLf,
 }
 
@@ -122,33 +124,36 @@ impl Console {
 
         if !self.split_lines {
             if !data.is_empty() {
-                self.add_rx(stamp, data.to_vec());
+                self.add(stamp, data, true);
             }
             return;
         }
 
-        // 追加到未完成行，再按换行切分出完整行。
-        //
-        // 这里必须只扫一遍、只搬一次：设备一次回几百行时，如果每切一行都
-        // "从头 position 再 drain"，代价是 O(行数 × 字节数)，921600 波特下
-        // 光切行就能把 UI 线程占满。
-        self.partial.extend_from_slice(data);
-        let mut start = 0usize;
-        while let Some(rel) = self.partial[start..].iter().position(|&b| b == b'\n') {
-            let end = start + rel;
-            let mut line: Vec<u8> = self.partial[start..end].to_vec();
-            if line.last() == Some(&b'\r') {
-                line.pop(); // 兼容 CRLF
+        // Complete lines borrow the read buffer. Only a line spanning reads needs staging.
+        let mut rest = data;
+        while let Some(end) = rest.iter().position(|&b| b == b'\n') {
+            let line = &rest[..end];
+            if self.partial.is_empty() {
+                self.add(stamp, line.strip_suffix(b"\r").unwrap_or(line), true);
+            } else {
+                let mut buf = std::mem::take(&mut self.partial);
+                buf.extend_from_slice(line);
+                self.add(stamp, buf.strip_suffix(b"\r").unwrap_or(&buf), true);
+                buf.clear();
+                if buf.capacity() <= MAX_PARTIAL {
+                    self.partial = buf;
+                }
             }
-            self.add_rx(stamp, line);
-            start = end + 1;
+            rest = &rest[end + 1..];
         }
-        if start > 0 {
-            self.partial.drain(..start);
-        }
-        if self.partial.len() > MAX_PARTIAL {
-            let line = std::mem::take(&mut self.partial);
-            self.add_rx(stamp, line);
+        if self.partial.is_empty() && rest.len() > MAX_PARTIAL {
+            self.add(stamp, rest, true);
+        } else {
+            self.partial.extend_from_slice(rest);
+            if self.partial.len() > MAX_PARTIAL {
+                let line = std::mem::take(&mut self.partial);
+                self.add(stamp, &line, true);
+            }
         }
     }
 
@@ -162,21 +167,29 @@ impl Console {
         if data.is_empty() {
             return;
         }
-        self.add_tx(stamp, data.to_vec());
+        self.add(stamp, data, false);
     }
-
-    fn add_rx(&mut self, stamp: &str, bytes: Vec<u8>) {
-        self.add(stamp, bytes, true)
-    }
-    fn add_tx(&mut self, stamp: &str, bytes: Vec<u8>) {
-        self.add(stamp, bytes, false)
-    }
-    fn add(&mut self, stamp: &str, mut bytes: Vec<u8>, rx: bool) {
+    fn add(&mut self, stamp: &str, bytes: &[u8], rx: bool) {
         self.seq += 1;
-        let truncated = bytes.len() > self.max_bytes;
-        if truncated {
-            bytes = bytes.split_off(bytes.len() - self.max_bytes);
+        let offset = bytes.len().saturating_sub(self.max_bytes);
+        self.add_shared(stamp, Arc::from(&bytes[offset..]), rx, offset > 0);
+    }
+    pub fn timestamp(&self, stamp: &str) -> Arc<str> {
+        match self.rows.back() {
+            Some(last) if &*last.time == stamp => last.time.clone(),
+            _ => stamp.into(),
         }
+    }
+    pub fn push_sent(&mut self, bytes: Arc<[u8]>) {
+        if bytes.len() > self.max_bytes {
+            self.push_tx(&bytes);
+            return;
+        }
+        self.tx_bytes += bytes.len() as u64;
+        self.seq += 1;
+        self.add_shared(&Self::now_stamp(), bytes, false, false);
+    }
+    fn add_shared(&mut self, stamp: &str, bytes: Arc<[u8]>, rx: bool, truncated: bool) {
         let (rx, tx) = if rx {
             (Some(bytes), None)
         } else {
@@ -184,7 +197,7 @@ impl Console {
         };
         self.restore(Row {
             seq: self.seq,
-            time: stamp.into(),
+            time: self.timestamp(stamp),
             rx,
             tx,
             truncated,
@@ -192,23 +205,52 @@ impl Console {
     }
     pub fn restore(&mut self, row: Row) {
         self.seq = row.seq;
-        self.held_bytes += row.bytes();
-        self.rows.push_back(row);
-        while self.rows.len() > self.max_rows || self.held_bytes > self.max_bytes {
+        let bytes = row.bytes();
+        if self.max_rows == 0 || bytes > self.max_bytes {
+            self.rows.clear();
+            self.held_bytes = 0;
+            return;
+        }
+        // Evict before insertion. Growing a full 5000-row deque would otherwise
+        // allocate space for thousands of entries that can never be used.
+        while self.rows.len() >= self.max_rows || self.held_bytes > self.max_bytes - bytes {
             self.held_bytes -= self.rows.pop_front().unwrap().bytes();
         }
+        let cap = self.rows.capacity();
+        if self.rows.len() == cap && cap.saturating_mul(2) > self.max_rows {
+            self.rows.reserve_exact(self.max_rows - cap);
+        }
+        self.held_bytes += bytes;
+        self.rows.push_back(row);
     }
     pub fn flush_partial(&mut self) {
         if !self.partial.is_empty() {
             let line = std::mem::take(&mut self.partial);
-            self.add_rx(&Self::now_stamp(), line);
+            self.add(&Self::now_stamp(), &line, true);
         }
     }
     /// 导出为日志文本（同时包含 HEX 与可读文本，便于事后排查）。
     ///
     /// 每条消息一行，便于搜索和对比。
     pub fn export_log(&self) -> String {
-        let mut out = String::with_capacity(self.rows.len() * 80);
+        let mut buf = Vec::new();
+        self.write_log(&mut buf).expect("writing to Vec");
+        String::from_utf8(buf).expect("formatted log is UTF-8")
+    }
+
+    pub fn snapshot(&self) -> Self {
+        Self {
+            rows: self.rows.clone(),
+            held_bytes: self.held_bytes,
+            rx_bytes: self.rx_bytes,
+            tx_bytes: self.tx_bytes,
+            seq: self.seq,
+            ..Default::default()
+        }
+    }
+
+    pub fn write_log(&self, mut writer: impl std::io::Write) -> std::io::Result<()> {
+        let mut out = String::with_capacity(8192);
         use std::fmt::Write as _;
         out.push_str("# 串口调试日志\n");
         let _ = writeln!(
@@ -221,6 +263,10 @@ impl Console {
         );
         out.push_str("# 格式: [时间] 方向 HEX |文本|\n");
         for row in &self.rows {
+            if out.len() >= 8192 {
+                writer.write_all(out.as_bytes())?;
+                out.clear();
+            }
             if row.truncated {
                 out.push_str("# 本条仅保留尾部\n");
             }
@@ -241,7 +287,8 @@ impl Console {
                 out.push_str("|\n");
             }
         }
-        out
+        writer.write_all(out.as_bytes())?;
+        writer.flush()
     }
 }
 
@@ -291,7 +338,19 @@ fn write_text_to(out: &mut String, text: &str) {
 /// 支持 `0D0A`、`0D 0A`、`0D,0A`、`0x0D 0x0A`、`0d-0a` 以及多行输入；
 /// 每个字节必须是两个十六进制字符。
 pub fn parse_hex(input: &str) -> Result<Vec<u8>, String> {
-    let mut digits = Vec::with_capacity(input.len());
+    let mut out = Vec::with_capacity(input.len() / 2);
+    let count = scan_hex(input, |byte| out.push(byte))?;
+    debug_assert_eq!(out.len(), count);
+    Ok(out)
+}
+
+pub fn hex_len(input: &str) -> Result<usize, String> {
+    scan_hex(input, |_| {})
+}
+
+fn scan_hex(input: &str, mut emit: impl FnMut(u8)) -> Result<usize, String> {
+    let mut high = None;
+    let mut count = 0;
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '0' && matches!(chars.peek(), Some('x') | Some('X')) {
@@ -299,26 +358,26 @@ pub fn parse_hex(input: &str) -> Result<Vec<u8>, String> {
             continue;
         }
         if c.is_ascii_hexdigit() {
-            digits.push(c);
+            let value = hex_val(c)?;
+            if let Some(hi) = high.take() {
+                emit((hi << 4) | value);
+                count += 1;
+            } else {
+                high = Some(value);
+            }
         } else if c.is_whitespace() || matches!(c, ',' | ';' | ':' | '-' | '_' | '|') {
             // 分隔符，忽略
         } else {
             return Err(format!("HEX 输入中存在非法字符 `{c}`"));
         }
     }
-    if digits.len() % 2 != 0 {
+    if high.is_some() {
         return Err(format!(
             "HEX 输入位数为奇数（{} 个十六进制字符），每字节需要两位",
-            digits.len()
+            count * 2 + 1
         ));
     }
-    let mut out = Vec::with_capacity(digits.len() / 2);
-    for pair in digits.chunks(2) {
-        let hi = hex_val(pair[0])?;
-        let lo = hex_val(pair[1])?;
-        out.push((hi << 4) | lo);
-    }
-    Ok(out)
+    Ok(count)
 }
 
 fn hex_val(c: char) -> Result<u8, String> {
@@ -365,6 +424,48 @@ pub fn format_duration(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_matches_encoding() {
+        for text in ["", "0xA0-0xff", " 0X00, 12\n34", "abc", "9g", "中文"] {
+            assert_eq!(hex_len(text), parse_hex(text).map(|bytes| bytes.len()));
+        }
+    }
+
+    #[test]
+    fn split_preserves_crlf_at_every_boundary() {
+        let data = b"first\r\n\nsecond\r\r\nthird\nlast";
+        for split in 0..=data.len() {
+            let mut c = Console::default();
+            c.push_rx_at(&data[..split], "now");
+            c.push_rx_at(&data[split..], "now");
+            assert!(Arc::ptr_eq(&c.rows[0].time, &c.rows[3].time));
+            c.flush_partial();
+            let rows: Vec<_> = c.rows.iter().map(|r| r.rx.as_deref().unwrap()).collect();
+            assert_eq!(
+                rows,
+                [b"first".as_slice(), b"", b"second\r", b"third", b"last"]
+            );
+            assert_eq!(c.rx_bytes, data.len() as u64);
+        }
+    }
+
+    #[test]
+    fn export_snapshot_survives_clear_and_propagates_errors() {
+        let mut c = Console::default();
+        c.push_tx_at(&[65; 4096], "before");
+        c.push_rx_at(b"next\n", "after");
+        let snapshot = c.snapshot();
+        assert!(Arc::ptr_eq(
+            c.rows[0].tx.as_ref().unwrap(),
+            snapshot.rows[0].tx.as_ref().unwrap()
+        ));
+        c.clear();
+        let text = snapshot.export_log();
+        assert!(text.contains("[before] TX 41 41"));
+        assert!(text.contains("[after] RX 6E 65 78 74"));
+        assert!(snapshot.write_log(&mut [0u8; 5][..]).is_err());
+    }
 
     #[test]
     fn hex_roundtrip() {
@@ -430,6 +531,22 @@ mod tests {
         c.push_rx_at(b"A\r\nB", "T");
         assert_eq!(c.rows.len(), 1);
         assert_eq!(format_text(c.rows[0].rx.as_deref().unwrap()), "A··B");
+    }
+
+    #[test]
+    fn full_ring_stays_bounded_through_wraparound() {
+        let mut c = Console::default();
+        for _ in 0..15000 {
+            c.push_rx_at(b"x\n", "t");
+        }
+        assert_eq!(c.rows.len(), 5000);
+        assert_eq!(c.rows.front().unwrap().seq, 10001);
+        assert_eq!(c.held_bytes, 5000);
+        assert!(c.rows.capacity() <= 5000);
+        c.max_rows = 0;
+        c.push_rx_at(b"y\n", "t");
+        assert!(c.rows.is_empty());
+        assert_eq!(c.held_bytes, 0);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "serial-debugger"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "跨平台串口调试工具，图形界面，支持 HEX/文本收发、定时发送与日志导出"
 license = "MIT"
@@ -9,16 +9,29 @@ keywords = ["serial", "uart", "debug", "gpui", "embedded"]
 categories = ["command-line-utilities", "development-tools::debugging"]
 
 [dependencies]
+async-channel = "2.5.0"
 chrono = "0.4.45"
 gpui = { package = "gpui-pre", version = "=0.3.16" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features=["font-kit","wayland","x11","runtime_shaders"] }
 gpui-component = "=0.13.0"
 gpui-base = "=0.13.0"
 gpui-kit-assets = "=0.13.0"
+ropey = "=2.0.0-beta.1"
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 serialport = "4.10.1"
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6.2"
+windows-sys = { version = "0.61.2", features = [
+    "Wdk_System_SystemServices",
+    "Win32_Foundation",
+    "Win32_System_SystemInformation",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [profile.release]
 # 去掉符号表，exe 体积可再小几 MB（崩溃排查用 debug 构建）
