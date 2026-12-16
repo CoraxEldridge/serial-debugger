@@ -27,7 +27,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libudev-dev libxkbcommon-dev libxcb-render0-dev \
-            libxcb-shape0-dev libxcb-xfixes0-dev libssl-dev
+            libxcb-shape0-dev libxcb-xfixes0-dev libssl-dev libfontconfig1-dev libwayland-dev libxkbcommon-x11-dev libzstd-dev libvulkan-dev
       - name: 格式检查
         run: cargo fmt --check
       - name: Clippy

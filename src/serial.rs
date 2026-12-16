@@ -16,9 +16,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use serialport::{
-    ClearBuffer, DataBits, FlowControl, Parity, SerialPort, SerialPortType, StopBits,
-};
+use serialport::{DataBits, FlowControl, Parity, SerialPort, SerialPortType, StopBits};
 
 /// 读超时：决定关闭串口时读线程多快能退出，也影响最小发送延迟。
 const READ_TIMEOUT: Duration = Duration::from_millis(30);
@@ -145,7 +143,7 @@ impl PortConfig {
 }
 
 /// 一个可选串口的描述。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PortDesc {
     pub name: String,
     pub detail: String,
@@ -378,7 +376,8 @@ impl SerialLink {
             .try_clone()
             .map_err(|e| format!("创建写句柄失败：{e}"))?;
 
-        let (event_tx, event_rx) = mpsc::channel();
+        // Bound queued RX payloads to at most 4 MiB per session.
+        let (event_tx, event_rx) = mpsc::sync_channel(512);
         let (job_tx, job_rx) = mpsc::sync_channel(TX_QUEUE);
         let stop = Arc::new(AtomicBool::new(false));
 
@@ -423,6 +422,8 @@ impl SerialLink {
         self.port = None;
         // 关掉发送队列：写线程收完当前任务后退出。
         self.jobs = None;
+        // Wake a producer blocked on a full channel before waiting for it.
+        self.events = None;
         if let Some(handle) = self.reader.take() {
             let _ = handle.join();
         }
@@ -433,7 +434,7 @@ impl SerialLink {
         {
             let _ = handle.join();
         }
-        self.events = None;
+
         self.opened_at = None;
     }
 
@@ -517,13 +518,6 @@ impl SerialLink {
             port.read_data_set_ready().ok()?,
         ))
     }
-
-    /// 清空驱动缓冲区（接收/发送）。
-    pub fn clear_buffers(&mut self) {
-        if let Some(port) = self.port.as_mut() {
-            let _ = port.clear(ClearBuffer::All);
-        }
-    }
 }
 
 impl Drop for SerialLink {
@@ -572,7 +566,7 @@ fn tx_budget(baud: u32, len: usize) -> Duration {
 
 fn read_loop(
     mut port: Box<dyn SerialPort>,
-    events: Sender<LinkEvent>,
+    events: SyncSender<LinkEvent>,
     stop: Arc<AtomicBool>,
     waker: Waker,
 ) {
@@ -608,7 +602,7 @@ fn read_loop(
 fn write_loop(
     mut port: Box<dyn SerialPort>,
     jobs: Receiver<TxJob>,
-    events: Sender<LinkEvent>,
+    events: SyncSender<LinkEvent>,
     stop: Arc<AtomicBool>,
     baud: u32,
 ) {
@@ -623,6 +617,10 @@ fn write_loop(
         }
         let deadline = started + tx_budget(baud, bytes.len());
         let result = write_all_until(|chunk| port.write(chunk), &bytes, deadline);
+        // A synchronous client waits for the ack before polling the bounded event queue.
+        if let Some(ack) = ack {
+            let _ = ack.try_send(result.clone());
+        }
         match &result {
             Ok(()) => {
                 let _ = events.send(LinkEvent::Sent {
@@ -633,9 +631,6 @@ fn write_loop(
             Err(e) => {
                 let _ = events.send(LinkEvent::SendFailed(e.clone()));
             }
-        }
-        if let Some(ack) = ack {
-            let _ = ack.try_send(result);
         }
     }
 }
